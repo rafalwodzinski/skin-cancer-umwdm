@@ -156,6 +156,9 @@ Repozytorium GitHub nie przechowuje dużych plików binarnych (obrazów, plików
 # Bezpieczne pobranie surowych danych do data/raw/ w korzeniu projektu:
 python src/data/download_data.py
 
+# Pobranie wyłącznie plików metadanych (.csv) bez obrazów (np. do EDA):
+python src/data/download_data.py --metadata-only
+
 # Wymuszenie ponownego pobrania nawet jeśli dane już istnieją:
 python src/data/download_data.py --force
 ```
@@ -287,10 +290,10 @@ python train.py \
 4. **Porównanie statystyczne (`old_notebooks/04_models_comparison.ipynb`):**
    * Test Friedmana oraz test post-hoc Nemenyiego potwierdzające istotną statystycznie przewagę podejścia hybrydowego (DenseNet + SVM) nad klasycznym softmaxem.
 
-5. **EDA kliniczna ISIC 2019 (`01_clinical_eda.ipynb`):**
-   * Analiza pięciu najliczniejszych klas, wieku, płci, lokalizacji anatomicznej i braków danych; testy chi-kwadrat oraz Kruskala-Wallisa.
-   * Gdy brakuje CSV, pobiera automatycznie oficjalne metadane i ground truth ISIC 2019 (bez obrazów) do `data/raw/`; można też wskazać własne pliki zmiennymi `ISIC_2019_METADATA` i `ISIC_2019_GROUND_TRUTH`.
-   * Eksportuje cztery wykresy do `figures/eda/` oraz raport do `reports/clinical_eda_statistics.md`.
+5. **EDA kliniczna ISIC 2024 (`01_clinical_eda.ipynb`):**
+   * Analiza **wszystkich klas** (`iddx_1`: `Benign`, `Malignant`, `Indeterminate` oraz wszystkich 26 grup szczegółowych `iddx_3`), wieku, płci, lokalizacji anatomicznej, średnicy zmiany (`clin_size_long_diam_mm`) i braków danych; testy chi-kwadrat oraz Kruskala-Wallisa.
+   * Gdy brakuje CSV w `data/raw/`, pobiera automatycznie wyłącznie metadane, ground truth i suplement ISIC 2024 (bez obrazów) przez `src/data/download_data.py --metadata-only`; można też wskazać własne pliki zmiennymi `ISIC_2024_METADATA`, `ISIC_2024_GROUND_TRUTH` oraz `ISIC_2024_SUPPLEMENT`.
+   * Eksportuje pięć wykresów do `figures/eda/` oraz raport do `reports/clinical_eda_statistics.md`.
 
 ---
 

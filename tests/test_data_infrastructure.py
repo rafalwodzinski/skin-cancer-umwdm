@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from src.utils.device_check import get_device
-from src.data.download_data import download_raw_data, PROJECT_ROOT
+from src.data.download_data import download_raw_data, init_kaggle_api, PROJECT_ROOT
 from src.utils.artifact_sync import download_artifacts, upload_artifacts
 
 
@@ -91,3 +91,127 @@ def test_upload_artifacts_raises_when_empty_folder(tmp_path):
 
     with pytest.raises(ValueError, match="nie zawiera żadnych plików"):
         upload_artifacts(folder_to_upload=str(test_dir))
+
+
+def test_download_raw_data_metadata_only_downloads_only_csv(tmp_path):
+    test_dir = tmp_path / "raw"
+    test_dir.mkdir(parents=True)
+    (test_dir / ".gitkeep").write_text("")
+
+    page1 = MagicMock(
+        files=[MagicMock(name="img1.jpg"), MagicMock(name="train-metadata.csv")],
+        next_page_token="tok2",
+    )
+    page1.files[0].name = "img1.jpg"
+    page1.files[1].name = "train-metadata.csv"
+
+    page2 = MagicMock(
+        files=[MagicMock(name="test-metadata.CSV"), MagicMock(name="train-image.hdf5")],
+        next_page_token="",
+    )
+    page2.files[0].name = "test-metadata.CSV"
+    page2.files[1].name = "train-image.hdf5"
+
+    mock_api = MagicMock()
+    mock_api.dataset_list_files.side_effect = [page1, page2]
+
+    with patch("src.data.download_data.init_kaggle_api", return_value=mock_api):
+        result = download_raw_data(
+            dataset="test-team/isic2024",
+            download_dir=str(test_dir),
+            force=False,
+            metadata_only=True,
+        )
+
+    assert result == test_dir
+    mock_api.dataset_download_cli.assert_not_called()
+    assert mock_api.dataset_download_file.call_count == 2
+    mock_api.dataset_download_file.assert_any_call(
+        dataset="test-team/isic2024",
+        file_name="train-metadata.csv",
+        path=str(test_dir),
+        force=False,
+        quiet=False,
+        unzip=True,
+    )
+    mock_api.dataset_download_file.assert_any_call(
+        dataset="test-team/isic2024",
+        file_name="test-metadata.CSV",
+        path=str(test_dir),
+        force=False,
+        quiet=False,
+        unzip=True,
+    )
+
+
+def test_download_raw_data_metadata_only_probes_candidates_when_truncated(tmp_path):
+    test_dir = tmp_path / "raw"
+    test_dir.mkdir(parents=True)
+
+    gt_entry = MagicMock()
+    gt_entry.name = "ISIC_2024_Training_GroundTruth.csv"
+    pages = [
+        MagicMock(files=[gt_entry] if i == 0 else [], next_page_token=f"tok_{i + 1}")
+        for i in range(6)
+    ]
+
+    mock_api = MagicMock()
+    mock_api.dataset_list_files.side_effect = pages
+
+    def fake_download(dataset, file_name, path, force, quiet, unzip):
+        if file_name not in {
+            "ISIC_2024_Training_GroundTruth.csv",
+            "ISIC_2024_Training_Input/metadata.csv",
+            "ISIC_2024_Training_Supplement.csv",
+        }:
+            raise RuntimeError("404 Client Error: Not Found")
+
+    mock_api.dataset_download_file.side_effect = fake_download
+
+    with patch("src.data.download_data.init_kaggle_api", return_value=mock_api):
+        download_raw_data(
+            dataset="test-team/isic2024",
+            download_dir=str(test_dir),
+            force=False,
+            metadata_only=True,
+        )
+
+    downloaded_files = [call.kwargs["file_name"] for call in mock_api.dataset_download_file.call_args_list]
+    assert "ISIC_2024_Training_GroundTruth.csv" in downloaded_files
+    assert "ISIC_2024_Training_Input/metadata.csv" in downloaded_files
+    assert "ISIC_2024_Training_Supplement.csv" in downloaded_files
+
+
+def test_download_raw_data_metadata_only_raises_when_no_csv(tmp_path):
+    test_dir = tmp_path / "raw"
+    test_dir.mkdir(parents=True)
+
+    file_entry = MagicMock()
+    file_entry.name = "train-image.hdf5"
+    mock_api = MagicMock()
+    mock_api.dataset_list_files.return_value = MagicMock(files=[file_entry], next_page_token="")
+
+    with patch("src.data.download_data.init_kaggle_api", return_value=mock_api):
+        with pytest.raises(FileNotFoundError, match=r"\.csv"):
+            download_raw_data(
+                dataset="test-team/isic2024",
+                download_dir=str(test_dir),
+                force=False,
+                metadata_only=True,
+            )
+
+
+def test_init_kaggle_api_supports_kgat_token(monkeypatch, tmp_path):
+    monkeypatch.setenv("KAGGLE_CONFIG_DIR", str(tmp_path / "kaggle_cfg"))
+    monkeypatch.delenv("KAGGLE_API_TOKEN", raising=False)
+    monkeypatch.setenv("KAGGLE_USERNAME", "test_user")
+    monkeypatch.setenv("KAGGLE_KEY", "KGAT_test_token_value")
+
+    mock_api = MagicMock()
+    with patch("kaggle.api.kaggle_api_extended.KaggleApi", return_value=mock_api):
+        api = init_kaggle_api()
+
+    assert api is mock_api
+    mock_api.authenticate.assert_called_once()
+    import os
+    assert os.environ["KAGGLE_API_TOKEN"] == "KGAT_test_token_value"
