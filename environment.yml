@@ -4,7 +4,7 @@ channels:
   - conda-forge
   - defaults
 dependencies:
-  - python=3.10
+  - python=3.11
   - pip
   - pytorch
   - torchvision
@@ -13,11 +13,11 @@ dependencies:
   - scikit-learn
   - scipy
   - matplotlib
-  - seaborn
+  - seaborn>=0.13.0
   - tqdm
   - jupyter
   - pytest
   - pip:
     - scikit-posthocs
     - python-dotenv
-    - kaggle
+    - kaggle>=2.0.0
