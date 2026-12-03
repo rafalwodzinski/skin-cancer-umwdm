@@ -69,7 +69,7 @@
 
 | Cecha | χ² | df | p-value | V Craméra | N | Min. oczekiwana | Oczekiwane < 5 (%) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| anatom_site_general | 417.5228 | 10 | 1.74915e-83 | 0.023 | 401,059 | 1.636 | 11.1% |
+| anatom_site_general | 404.2517 | 8 | 2.30688e-82 | 0.023 | 395,303 | 3.474 | 6.7% |
 | sex | 16.1722 | 2 | 0.000307788 | 0.006 | 389,542 | 34.696 | 0.0% |
 
 ## Testy Kruskala-Wallisa (vs wszystkie klasy `iddx_1`)
@@ -78,7 +78,8 @@
   - Kompletne obserwacje wg klasy: Benign: 397,758; Malignant: 390; Indeterminate: 113.
 - **Średnica zmiany (`clin_size_long_diam_mm`)**: H = **64.5409**, df = **2**, p-value = **9.66318e-15**, ε² = **0.00016**, N = **401,059**.
   - Kompletne obserwacje wg klasy: Benign: 400,552; Malignant: 393; Indeterminate: 114.
-- **Wiek między wszystkimi klasami szczegółowymi (`detailed_diagnosis`)**: H = **303.6080**, df = **25**, p-value = **1.13466e-49**, ε² = **0.00070**.
+- **Wiek między wszystkimi klasami szczegółowymi (`detailed_diagnosis`)**: H = **303.6080**, df = **25**, p-value = **1.13466e-49**, ε² = **0.00070** (uwaga: 9 klas ma n < 5, w tym 5 klas z n = 1).
+- **Wiek między klasami szczegółowymi z n >= 5 (analiza wrażliwości, 17 klas)**: H = **294.2121**, df = **16**, p-value = **4.02409e-53**, ε² = **0.00070**.
 
 ## Interpretacja i ograniczenia
 

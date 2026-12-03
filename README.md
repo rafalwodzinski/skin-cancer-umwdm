@@ -1,6 +1,6 @@
 # Skin cancer diagnosis using dermatological image analysis
 
-![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
+![Python](https://img.shields.io/badge/Python-3.11%2B-blue)
 ![PyTorch](https://img.shields.io/badge/PyTorch-Deep%20Learning-red)
 ![Tests](https://img.shields.io/badge/Tests-Pytest%20Passing-brightgreen)
 ![Status](https://img.shields.io/badge/Status-B.Eng._Thesis-success)
@@ -15,6 +15,7 @@ The project combines deep transfer learning (**DenseNet-121**) with classical Ma
 
 ```text
 skin-cancer-umwdm/
+├── 01_clinical_eda.ipynb     # EDA kliniczna i testy statystyczne dla ISIC 2024
 ├── train.py                  # Główny skrypt CLI do treningu pojedynczego foldu
 ├── environment.yml           # Definicja środowiska Conda / Mamba
 ├── requirements.txt          # Zależności dla instalatora pip / venv
@@ -27,13 +28,14 @@ skin-cancer-umwdm/
 │   └── processed/            # Przetworzone zbiory danych i cechy (.gitkeep)
 │
 ├── models/                   # Lokalne wagi modeli i artefakty (.pth, .parquet) (.gitkeep)
+├── reports/                  # Raporty tekstowe i Markdown (np. clinical_eda_statistics.md)
 │
 ├── src/                      # Kod źródłowy (pakiet modularny)
 │   ├── __init__.py
 │   ├── data/
 │   │   ├── __init__.py
 │   │   ├── dataset.py        # Klasa ISICDataset, transformacje, get_fold_data
-│   │   └── download_data.py  # Pobieranie surowych danych ISIC 2024 z Kaggle API do data/raw/
+│   │   └── download_data.py  # Pobieranie surowych danych / metadanych ISIC 2024 z Kaggle API
 │   ├── models/
 │   │   ├── __init__.py
 │   │   ├── densenet.py       # Architektura DenseNet-121, ekstraktor cech
@@ -54,6 +56,7 @@ skin-cancer-umwdm/
 │   └── test_trainer.py       # Testy funkcji get_loss, setup_stage oraz pętli CLI
 │
 ├── figures/                  # Wykresy i wizualizacje wygenerowane podczas badań
+│   ├── eda/                  # Wykresy z EDA klinicznej ISIC 2024 (.png)
 │   ├── macierz_pomylek_DenseNet-121_test.pdf
 │   ├── krzywe_uczenia_glowne.pdf
 │   └── ...
@@ -90,7 +93,7 @@ conda activate skin-cancer-umwdm
 ### Wariant 2: Python Virtual Environment (`venv` + `pip`)
 
 ```bash
-# 1. Utworzenie wirtualnego środowiska (Python 3.10+)
+# 1. Utworzenie wirtualnego środowiska (Python 3.11+)
 python3 -m venv venv
 
 # 2. Aktywacja środowiska
@@ -114,13 +117,16 @@ Do komunikacji z Kaggle API (pobieranie surowych danych i artefaktów modeli) wy
    ```bash
    cp .env.example .env
    ```
-2. Pobierz swój token z Kaggle: przejdź do profilu [Kaggle](https://www.kaggle.com/) -> `Settings` -> sekcja `API` -> `Create New Token` (pobierze się plik `kaggle.json`).
-3. Uzupełnij w pliku `.env` swoje wartości:
+2. Poproś właściciela zbiorów na Kaggle o dodanie Twojego konta w **Settings -> Sharing** (rola **Viewer** do pobierania `isic2024`, rola **Editor** do wysyłania artefaktów do `skin-cancer-models-artifacts`).
+3. Pobierz swój token z Kaggle: przejdź do profilu [Kaggle](https://www.kaggle.com/) -> `Settings` -> sekcja `API` -> wygeneruj nowy token (`KGAT_...` lub klasyczny `kaggle.json`).
+4. Uzupełnij w pliku `.env` swoje wartości (wystarczy `KAGGLE_API_TOKEN` dla nowego tokenu `KGAT_...` albo para `KAGGLE_USERNAME` + `KAGGLE_KEY`):
    ```env
+   KAGGLE_API_TOKEN=KGAT_twoj_token_api
+   # LUB klasycznie:
    KAGGLE_USERNAME=twoj_login_kaggle
    KAGGLE_KEY=twoj_klucz_api_kaggle
 
-   # Identyfikatory prywatnych zbiorów zespołu:
+   # Identyfikatory prywatnych zbiorów zespołu (nie zmieniaj właściciela!):
    KAGGLE_RAW_DATASET="rafalwodzinski/isic2024"
    KAGGLE_ARTIFACTS_DATASET="rafalwodzinski/skin-cancer-models-artifacts"
    ```
@@ -173,9 +179,12 @@ Katalog `models/` w korzeniu projektu służy do wymiany wag modeli `.pth`, meta
 # Pobranie najnowszych modeli i artefaktów do folderu models/:
 python src/utils/artifact_sync.py --download
 
-# Wypchnięcie nowej wersji wytrenowanych modeli na Kaggle:
+# Wypchnięcie nowej wersji wytrenowanych modeli na Kaggle (zawsze po wcześniejszym --download!):
 python src/utils/artifact_sync.py --upload -m "Wytrenowane wagi DenseNet-121 fold 0 (MCC: 0.74)"
 ```
+
+> [!TIP]
+> Przed każdym `--upload` uruchom najpierw `--download`, aby w katalogu `models/` mieć komplet aktualnych plików zespołu i nie nadpisać cudzych artefaktów.
 
 Funkcje te można również importować bezpośrednio w kodzie Python:
 ```python

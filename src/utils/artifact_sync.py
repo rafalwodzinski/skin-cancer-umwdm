@@ -14,12 +14,20 @@ load_dotenv(PROJECT_ROOT / ".env")
 
 def init_kaggle_api():
     """Weryfikuje zmienne środowiskowe i inicjalizuje klienta Kaggle API."""
+    api_token = os.getenv("KAGGLE_API_TOKEN")
     username = os.getenv("KAGGLE_USERNAME")
     key = os.getenv("KAGGLE_KEY")
 
-    if not username or not key or username == "twój_login_kaggle" or key.startswith("twój_"):
+    # Nowe tokeny Kaggle API (KGAT_...) wymagają zmiennej KAGGLE_API_TOKEN w kaggle>=2.0
+    if not api_token and key and key.startswith("KGAT_"):
+        os.environ["KAGGLE_API_TOKEN"] = key
+        api_token = key
+
+    if not api_token and (
+        not username or not key or username == "twój_login_kaggle" or key.startswith("twój_")
+    ):
         raise EnvironmentError(
-            "Brak poprawnych danych uwierzytelniających Kaggle (KAGGLE_USERNAME, KAGGLE_KEY) w pliku .env!\n"
+            "Brak poprawnych danych uwierzytelniających Kaggle (KAGGLE_API_TOKEN lub KAGGLE_USERNAME/KAGGLE_KEY) w pliku .env!\n"
             "Skopiuj .env.example do .env i uzupełnij swoje dane API z profilu Kaggle."
         )
 
@@ -90,7 +98,7 @@ def upload_artifacts(
     if not dataset:
         dataset = os.getenv(
             "KAGGLE_ARTIFACTS_DATASET",
-            "twoj-team/skin-cancer-models-artifacts",
+            "rafalwodzinski/skin-cancer-models-artifacts",
         )
 
     # Kaggle dataset_create_version wymaga obecności pliku dataset-metadata.json w folderze

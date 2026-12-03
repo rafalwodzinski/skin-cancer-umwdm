@@ -1,6 +1,8 @@
 import argparse
+import inspect
 import os
 import sys
+import zipfile
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -86,6 +88,50 @@ def _is_not_found_error(exc: Exception) -> bool:
     return "404" in str(exc)
 
 
+def _download_single_csv(api, dataset: str, file_name: str, target_path: Path, force: bool) -> None:
+    """Pobiera pojedynczy plik CSV (kompatybilnie z kaggle 1.x i 2.x) i rozpakowuje ewentualny .zip."""
+    file_rel_path = Path(file_name)
+    expected_path = target_path / file_rel_path
+    expected_path.parent.mkdir(parents=True, exist_ok=True)
+
+    kwargs = {
+        "dataset": dataset,
+        "file_name": file_name,
+        "path": str(target_path),
+        "force": force,
+        "quiet": False,
+    }
+    try:
+        sig = inspect.signature(api.dataset_download_file)
+        if "unzip" in sig.parameters:
+            kwargs["unzip"] = True
+    except (TypeError, ValueError):
+        pass
+
+    api.dataset_download_file(**kwargs)
+
+    # W kaggle 1.x dataset_download_file nie obsługuje unzip=True i może zapisać .zip lub spłaszczyć ścieżkę
+    zip_candidates = [
+        target_path / f"{file_name}.zip",
+        target_path / f"{file_rel_path.name}.zip",
+    ]
+    for zip_path in zip_candidates:
+        if zip_path.is_file():
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                members = zf.namelist()
+                extract_dir = (
+                    target_path
+                    if any("/" in member or "\\" in member for member in members)
+                    else expected_path.parent
+                )
+                zf.extractall(extract_dir)
+            zip_path.unlink()
+
+    flattened_path = target_path / file_rel_path.name
+    if not expected_path.is_file() and flattened_path.is_file() and flattened_path != expected_path:
+        flattened_path.replace(expected_path)
+
+
 def _download_metadata_csvs(api, dataset: str, target_path: Path, force: bool) -> list[str]:
     """Pobiera wyłącznie pliki .csv ze zbioru Kaggle, pomijając obrazy."""
     csv_files, truncated = _list_csv_files(api, dataset)
@@ -93,14 +139,7 @@ def _download_metadata_csvs(api, dataset: str, target_path: Path, force: bool) -
 
     for file_name in csv_files:
         print(f"[INFO] Pobieranie pliku metadanych: {file_name}")
-        api.dataset_download_file(
-            dataset=dataset,
-            file_name=file_name,
-            path=str(target_path),
-            force=force,
-            quiet=False,
-            unzip=True,
-        )
+        _download_single_csv(api, dataset, file_name, target_path, force=force)
         downloaded.append(file_name)
 
     # Dla bardzo dużych zbiorów (np. >400 tys. obrazów) dociągamy znane ścieżki metadanych bez pełnego stronicowania
@@ -109,14 +148,7 @@ def _download_metadata_csvs(api, dataset: str, target_path: Path, force: bool) -
             if candidate in downloaded:
                 continue
             try:
-                api.dataset_download_file(
-                    dataset=dataset,
-                    file_name=candidate,
-                    path=str(target_path),
-                    force=force,
-                    quiet=False,
-                    unzip=True,
-                )
+                _download_single_csv(api, dataset, candidate, target_path, force=force)
                 downloaded.append(candidate)
             except Exception as exc:
                 if _is_not_found_error(exc):

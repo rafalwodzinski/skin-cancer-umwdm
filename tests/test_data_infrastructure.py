@@ -1,11 +1,19 @@
+import os
+import sys
+import zipfile
 from pathlib import Path
+from types import ModuleType
 from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
 from src.utils.device_check import get_device
 from src.data.download_data import download_raw_data, init_kaggle_api, PROJECT_ROOT
-from src.utils.artifact_sync import download_artifacts, upload_artifacts
+from src.utils.artifact_sync import (
+    download_artifacts,
+    init_kaggle_api as init_artifact_kaggle_api,
+    upload_artifacts,
+)
 
 
 def test_get_device():
@@ -132,7 +140,6 @@ def test_download_raw_data_metadata_only_downloads_only_csv(tmp_path):
         path=str(test_dir),
         force=False,
         quiet=False,
-        unzip=True,
     )
     mock_api.dataset_download_file.assert_any_call(
         dataset="test-team/isic2024",
@@ -140,8 +147,38 @@ def test_download_raw_data_metadata_only_downloads_only_csv(tmp_path):
         path=str(test_dir),
         force=False,
         quiet=False,
-        unzip=True,
     )
+
+
+def test_download_raw_data_metadata_only_extracts_zip_for_kaggle_v1(tmp_path):
+    test_dir = tmp_path / "raw"
+    test_dir.mkdir(parents=True)
+
+    entry = MagicMock()
+    entry.name = "ISIC_2024_Training_Input/metadata.csv"
+
+    class FakeKaggleV1Api:
+        def dataset_list_files(self, dataset, page_token=None, page_size=200):
+            return MagicMock(files=[entry], next_page_token="")
+
+        def dataset_download_file(self, dataset, file_name, path=None, force=False, quiet=True):
+            # Symulacja kaggle 1.x: brak parametru `unzip` i zapis spłaszczonego pliku .zip
+            zip_path = Path(path) / "metadata.csv.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("metadata.csv", "isic_id,age_approx\nISIC_1,50\n")
+
+    with patch("src.data.download_data.init_kaggle_api", return_value=FakeKaggleV1Api()):
+        download_raw_data(
+            dataset="test-team/isic2024",
+            download_dir=str(test_dir),
+            force=False,
+            metadata_only=True,
+        )
+
+    extracted = test_dir / "ISIC_2024_Training_Input" / "metadata.csv"
+    assert extracted.is_file()
+    assert "ISIC_1,50" in extracted.read_text(encoding="utf-8")
+    assert not (test_dir / "metadata.csv.zip").exists()
 
 
 def test_download_raw_data_metadata_only_probes_candidates_when_truncated(tmp_path):
@@ -158,7 +195,7 @@ def test_download_raw_data_metadata_only_probes_candidates_when_truncated(tmp_pa
     mock_api = MagicMock()
     mock_api.dataset_list_files.side_effect = pages
 
-    def fake_download(dataset, file_name, path, force, quiet, unzip):
+    def fake_download(dataset, file_name, path, force, quiet, unzip=False):
         if file_name not in {
             "ISIC_2024_Training_GroundTruth.csv",
             "ISIC_2024_Training_Input/metadata.csv",
@@ -201,6 +238,20 @@ def test_download_raw_data_metadata_only_raises_when_no_csv(tmp_path):
             )
 
 
+def _fake_kaggle_modules(mock_api):
+    fake_kaggle = ModuleType("kaggle")
+    fake_api_pkg = ModuleType("kaggle.api")
+    fake_ext = ModuleType("kaggle.api.kaggle_api_extended")
+    fake_ext.KaggleApi = MagicMock(return_value=mock_api)
+    fake_api_pkg.kaggle_api_extended = fake_ext
+    fake_kaggle.api = fake_api_pkg
+    return {
+        "kaggle": fake_kaggle,
+        "kaggle.api": fake_api_pkg,
+        "kaggle.api.kaggle_api_extended": fake_ext,
+    }
+
+
 def test_init_kaggle_api_supports_kgat_token(monkeypatch, tmp_path):
     monkeypatch.setenv("KAGGLE_CONFIG_DIR", str(tmp_path / "kaggle_cfg"))
     monkeypatch.delenv("KAGGLE_API_TOKEN", raising=False)
@@ -208,10 +259,38 @@ def test_init_kaggle_api_supports_kgat_token(monkeypatch, tmp_path):
     monkeypatch.setenv("KAGGLE_KEY", "KGAT_test_token_value")
 
     mock_api = MagicMock()
-    with patch("kaggle.api.kaggle_api_extended.KaggleApi", return_value=mock_api):
+    with patch.dict(sys.modules, _fake_kaggle_modules(mock_api)):
         api = init_kaggle_api()
 
     assert api is mock_api
     mock_api.authenticate.assert_called_once()
-    import os
     assert os.environ["KAGGLE_API_TOKEN"] == "KGAT_test_token_value"
+
+
+def test_artifact_sync_init_kaggle_api_supports_kgat_token(monkeypatch, tmp_path):
+    monkeypatch.setenv("KAGGLE_CONFIG_DIR", str(tmp_path / "kaggle_cfg"))
+    monkeypatch.delenv("KAGGLE_API_TOKEN", raising=False)
+    monkeypatch.setenv("KAGGLE_USERNAME", "test_user")
+    monkeypatch.setenv("KAGGLE_KEY", "KGAT_artifact_token_value")
+
+    mock_api = MagicMock()
+    with patch.dict(sys.modules, _fake_kaggle_modules(mock_api)):
+        api = init_artifact_kaggle_api()
+
+    assert api is mock_api
+    mock_api.authenticate.assert_called_once()
+    assert os.environ["KAGGLE_API_TOKEN"] == "KGAT_artifact_token_value"
+
+
+def test_upload_artifacts_uses_team_default_dataset_fallback(monkeypatch, tmp_path):
+    monkeypatch.delenv("KAGGLE_ARTIFACTS_DATASET", raising=False)
+    test_dir = tmp_path / "models"
+    test_dir.mkdir(parents=True)
+    (test_dir / "best_model.pth").write_text("weights")
+
+    mock_api = MagicMock()
+    with patch("src.utils.artifact_sync.init_kaggle_api", return_value=mock_api):
+        upload_artifacts(folder_to_upload=str(test_dir), version_notes="Fallback check")
+
+    meta_file = test_dir / "dataset-metadata.json"
+    assert "rafalwodzinski/skin-cancer-models-artifacts" in meta_file.read_text(encoding="utf-8")

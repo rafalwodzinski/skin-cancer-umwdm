@@ -6,9 +6,9 @@ scikit-learn
 scikit-posthocs
 scipy
 matplotlib
-seaborn
+seaborn>=0.13.0
 tqdm
 jupyter
 pytest
 python-dotenv
-kaggle
+kaggle>=2.0.0
