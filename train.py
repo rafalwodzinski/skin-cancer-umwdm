@@ -41,10 +41,17 @@ from src.data.dataset import (
 from src.data.prepare_splits import get_fold_splits
 from src.models.densenet import get_model
 from src.models.extract_features import (
+    build_oof_dataframe,
     extract_and_save_oof_parquet,
     extract_image_ids,
+    save_oof_parquet,
 )
-from src.models.trainer import Trainer, get_loss, load_class_weights_from_json
+from src.models.trainer import (
+    BalancedEpochSampler,
+    Trainer,
+    get_loss,
+    load_class_weights_from_json,
+)
 from src.utils.device_check import get_device
 from src.utils.logger import CSVLogger
 from src.utils.metrics import plot_confusion_matrix
@@ -123,11 +130,15 @@ def build_dataloaders_for_fold(
     num_workers: int,
     img_size: int,
     device: torch.device,
-) -> Tuple[DataLoader, DataLoader, pd.DataFrame, pd.DataFrame]:
+    max_majority_ratio: Optional[float] = None,
+    minority_repeat: int = 1,
+    seed: int = 42,
+) -> Tuple[DataLoader, DataLoader, pd.DataFrame, pd.DataFrame, Optional[BalancedEpochSampler]]:
     """
-    Tworzy loadery `(train_loader, val_loader, train_df, val_df)` obsługując oba schematy:
+    Tworzy loadery `(train_loader, val_loader, train_df, val_df, train_sampler)` obsługując oba schematy:
     - nowy schemat ISIC 2024 (`splits_metadata.csv`: `isic_id`, `split`, `fold`)
-      z rygorystyczną fold-specyficzną imputacją zero-leakage (`get_fold_splits`),
+      z rygorystyczną fold-specyficzną imputacją zero-leakage (`get_fold_splits`)
+      oraz opcjonalnym `BalancedEpochSampler`,
     - schemat legacy ISIC 2019 (`nazwa_pliku`, `typ_puli`, `nr_podzbioru`).
     """
     uses_new_splits = {"isic_id", "target", "split", "fold"}.issubset(df.columns)
@@ -147,13 +158,26 @@ def build_dataloaders_for_fold(
         train_ds = ISICDataset(train_df, root_dir=images_dir, transform=train_tf)
         val_ds = ISICDataset(val_df, root_dir=images_dir, transform=val_tf)
 
+        train_sampler: Optional[BalancedEpochSampler] = None
+        if max_majority_ratio is not None and max_majority_ratio > 0:
+            candidate_sampler = BalancedEpochSampler(
+                targets=train_df["target"].to_numpy(),
+                max_majority_ratio=max_majority_ratio,
+                minority_repeat=minority_repeat,
+                seed=seed,
+            )
+            if candidate_sampler.is_active:
+                train_sampler = candidate_sampler
+
         pin_memory = device.type == "cuda"
-        drop_last = len(train_ds) > batch_size
+        effective_train_len = len(train_sampler) if train_sampler is not None else len(train_ds)
+        drop_last = effective_train_len > batch_size
 
         train_loader = DataLoader(
             train_ds,
             batch_size=batch_size,
-            shuffle=True,
+            shuffle=(train_sampler is None),
+            sampler=train_sampler,
             num_workers=num_workers,
             pin_memory=pin_memory,
             drop_last=drop_last,
@@ -165,7 +189,7 @@ def build_dataloaders_for_fold(
             num_workers=num_workers,
             pin_memory=pin_memory,
         )
-        return train_loader, val_loader, train_df, val_df
+        return train_loader, val_loader, train_df, val_df, train_sampler
 
     if uses_legacy_splits:
         train_loader, val_loader, train_df = get_fold_data(
@@ -176,7 +200,7 @@ def build_dataloaders_for_fold(
             num_workers=num_workers,
         )
         val_df = df[(df["typ_puli"] == "trening") & (df["nr_podzbioru"] == fold_idx)].reset_index(drop=True)
-        return train_loader, val_loader, train_df, val_df
+        return train_loader, val_loader, train_df, val_df, None
 
     raise ValueError(
         "Ramka metadanych nie zawiera wymaganego schematu kolumn: "
@@ -217,8 +241,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--label-smoothing",
         type=float,
-        default=0.1,
-        help="Współczynnik label smoothing dla CrossEntropyLoss (domyślnie: 0.1).",
+        default=None,
+        help="Wygładzanie etykiet w CrossEntropyLoss (domyślnie: 0.0 dla ISIC 2024, 0.1 dla legacy ISIC 2019).",
+    )
+    parser.add_argument(
+        "--max-majority-ratio",
+        type=float,
+        default=None,
+        help=(
+            "Aktywuje BalancedEpochSampler: maksymalny stosunek klasy dominującej (Benign) "
+            "do sumy klas mniejszościowych w każdej epoce (np. 15.0 -> świeża podpróbka Benign "
+            "co epokę + 100%% klas rzadkich, przy pełnej walidacji)."
+        ),
+    )
+    parser.add_argument(
+        "--minority-repeat",
+        type=int,
+        default=1,
+        help="Krotność powtórzenia klas mniejszościowych w epoce przy --max-majority-ratio (domyślnie: 1).",
     )
     parser.add_argument(
         "--images-dir",
@@ -365,7 +405,7 @@ def main() -> None:
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    train_loader, val_loader, train_df, val_df = build_dataloaders_for_fold(
+    train_loader, val_loader, train_df, val_df, train_sampler = build_dataloaders_for_fold(
         df=df,
         fold_idx=args.fold,
         images_dir=images_dir,
@@ -373,16 +413,39 @@ def main() -> None:
         num_workers=args.num_workers,
         img_size=args.img_size,
         device=device,
+        max_majority_ratio=args.max_majority_ratio,
+        minority_repeat=args.minority_repeat,
+        seed=args.seed,
     )
-    print(
-        f"Dane załadowane: {len(train_loader.dataset)} próbek treningowych, "
-        f"{len(val_loader.dataset)} próbek walidacyjnych."
-    )
+    if train_sampler is not None:
+        print(
+            f"Dane załadowane: {len(train_loader.dataset)} próbek w puli treningowej "
+            f"(BalancedEpochSampler: {len(train_sampler)} próbek/epokę = "
+            f"{train_sampler.n_majority_epoch} dominującej + {train_sampler.n_minority_epoch} mniejszościowych), "
+            f"{len(val_loader.dataset)} próbek walidacyjnych (100% pełny fold)."
+        )
+    else:
+        print(
+            f"Dane załadowane: {len(train_loader.dataset)} próbek treningowych, "
+            f"{len(val_loader.dataset)} próbek walidacyjnych."
+        )
 
     model = get_model(
         num_classes=num_classes,
         device=device,
         pretrained=(not args.no_pretrained),
+    )
+
+    uses_new_splits = {"isic_id", "target", "split", "fold"}.issubset(df.columns)
+    effective_label_smoothing = (
+        args.label_smoothing
+        if args.label_smoothing is not None
+        else (0.0 if uses_new_splits else 0.1)
+    )
+    effective_counts = (
+        train_sampler.effective_class_counts(num_classes)
+        if train_sampler is not None
+        else None
     )
 
     criterion = get_loss(
@@ -392,10 +455,19 @@ def main() -> None:
         class_weights_path=class_weights_path,
         fold_idx=args.fold,
         weight_strategy=args.weight_strategy,
-        label_smoothing=args.label_smoothing,
+        label_smoothing=effective_label_smoothing,
+        effective_class_counts=effective_counts,
     )
-    if class_weights_path and args.weight_strategy in {"auto", "json", "json_sqrt"}:
-        print(f"Wczytano wagi klas z pliku: {class_weights_path} (strategia: {args.weight_strategy})")
+    if train_sampler is not None and args.weight_strategy in {"auto", "sqrt", "balanced"}:
+        print(
+            f"Wagi klas dopasowane do rozkładu BalancedEpochSampler "
+            f"(strategia: {args.weight_strategy}, label_smoothing={effective_label_smoothing})."
+        )
+    elif class_weights_path and args.weight_strategy in {"auto", "json", "json_sqrt"}:
+        print(
+            f"Wczytano wagi klas z pliku: {class_weights_path} "
+            f"(strategia: {args.weight_strategy}, label_smoothing={effective_label_smoothing})."
+        )
 
     warmup_epochs = 1 if args.dry_run else args.warmup_epochs
     finetune_epochs = 1 if args.dry_run else args.finetune_epochs
@@ -452,19 +524,31 @@ def main() -> None:
     )
     print(f"Zapisano macierz pomyłek do: {cm_path}")
 
-    # Eksport pliku OOF .parquet z 1024 cechami, prawdopodobieństwami i image_id
+    # Eksport pliku OOF .parquet z 1024 cechami, prawdopodobieństwami i image_id (bez drugiego przejścia po val_loader!)
     if not args.skip_oof_parquet:
         oof_path = output_dir / f"oof_densenet121_fold_{args.fold}.parquet"
-        extract_and_save_oof_parquet(
-            model=trainer.model,
-            dataloader=val_loader,
-            device=device,
-            image_ids=extract_image_ids(val_df),
-            class_names=class_names,
-            output_path=oof_path,
-            fold_idx=args.fold,
-            use_amp=(device.type == "cuda"),
-        )
+        if trainer.last_oof_data is not None:
+            y_true_oof, _, y_prob_oof, embeddings_oof = trainer.last_oof_data
+            oof_df = build_oof_dataframe(
+                image_ids=extract_image_ids(val_df)[: len(y_true_oof)],
+                y_true=y_true_oof,
+                y_prob=y_prob_oof,
+                embeddings=embeddings_oof,
+                class_names=class_names,
+                fold_idx=args.fold,
+            )
+            save_oof_parquet(oof_df, oof_path)
+        else:
+            extract_and_save_oof_parquet(
+                model=trainer.model,
+                dataloader=val_loader,
+                device=device,
+                image_ids=extract_image_ids(val_df),
+                class_names=class_names,
+                output_path=oof_path,
+                fold_idx=args.fold,
+                use_amp=(device.type == "cuda"),
+            )
         print(f"Zapisano cechy 1024-d i prawdopodobieństwa OOF do: {oof_path}")
 
     print(f"\nTrening foldu {args.fold} zakończony sukcesem!")

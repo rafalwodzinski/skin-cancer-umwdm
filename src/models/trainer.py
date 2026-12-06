@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.optim.lr_scheduler import ReduceLROnPlateau
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Sampler
 from tqdm import tqdm
 
 from src.models.densenet import extract_embeddings_and_logits
@@ -114,6 +114,99 @@ def load_class_weights_from_json(
     return torch.tensor(weights, dtype=torch.float32), ordered_class_names
 
 
+class BalancedEpochSampler(Sampler[int]):
+    """
+    Sampler epokowy dla skrajnie niezbalansowanych zbiorów medycznych (np. ISIC 2024:
+    ~256 tys. Benign vs ~630 zmian chorobowych).
+
+    W każdej epoce:
+    - zachowuje 100% próbek wszystkich klas mniejszościowych (opcjonalnie powielonych
+      `minority_repeat` razy),
+    - losuje świeży, inny w każdej epoce podzbiór klasy dominującej o rozmiarze
+      `round(max_majority_ratio * n_minority * minority_repeat)` bez zwracania,
+    - tasuje wybrane indeksy deterministycznie (`seed + epoch`).
+
+    Dzięki temu każdy batch zawiera realne przypadki nowotworowe, epoka na MPS/GPU
+    trwa ~1 minutę zamiast kilkunastu, a w trakcie kilkunastu epok model widzi
+    ponad 100–200 tys. różnych obrazów klasy łagodnej (przy 100% pełnej walidacji!).
+    """
+
+    def __init__(
+        self,
+        targets: Sequence[int],
+        max_majority_ratio: float = 15.0,
+        minority_repeat: int = 1,
+        seed: int = 42,
+    ):
+        if max_majority_ratio <= 0:
+            raise ValueError("Parametr `max_majority_ratio` musi być dodatni.")
+        if minority_repeat < 1:
+            raise ValueError("Parametr `minority_repeat` musi wynosić co najmniej 1.")
+
+        self.targets = np.asarray(targets, dtype=np.int64)
+        self.max_majority_ratio = float(max_majority_ratio)
+        self.minority_repeat = int(minority_repeat)
+        self.seed = int(seed)
+        self._epoch = 0
+
+        unique, counts = np.unique(self.targets, return_counts=True)
+        self.majority_class = int(unique[int(np.argmax(counts))])
+        self.majority_indices = np.flatnonzero(self.targets == self.majority_class)
+        self.minority_indices = np.flatnonzero(self.targets != self.majority_class)
+
+        self.n_minority = len(self.minority_indices)
+        self.n_majority_total = len(self.majority_indices)
+        self.n_minority_epoch = self.n_minority * self.minority_repeat
+
+        if self.n_minority == 0:
+            self.n_majority_epoch = self.n_majority_total
+            self.is_active = False
+        else:
+            desired_majority = int(round(self.max_majority_ratio * self.n_minority_epoch))
+            self.n_majority_epoch = min(self.n_majority_total, max(1, desired_majority))
+            self.is_active = (self.n_majority_epoch < self.n_majority_total) or (self.minority_repeat > 1)
+
+    def effective_class_counts(self, num_classes: int) -> np.ndarray:
+        """Zwraca efektywną liczbę próbek każdej klasy w pojedynczej epoce treningowej."""
+        counts = np.zeros(num_classes, dtype=np.float64)
+        for c in range(num_classes):
+            if c == self.majority_class:
+                counts[c] = float(self.n_majority_epoch)
+            else:
+                raw_c = int(np.sum(self.targets == c))
+                counts[c] = float(raw_c * self.minority_repeat)
+        return np.maximum(counts, 1.0)
+
+    def __iter__(self):
+        rng = np.random.default_rng(self.seed + self._epoch)
+        self._epoch += 1
+
+        if self.n_minority == 0:
+            indices = rng.permutation(len(self.targets))
+            return iter(indices.tolist())
+
+        if self.n_majority_epoch < self.n_majority_total:
+            sampled_maj = rng.choice(
+                self.majority_indices,
+                size=self.n_majority_epoch,
+                replace=False,
+            )
+        else:
+            sampled_maj = self.majority_indices
+
+        repeated_min = (
+            np.tile(self.minority_indices, self.minority_repeat)
+            if self.minority_repeat > 1
+            else self.minority_indices
+        )
+        epoch_indices = np.concatenate([sampled_maj, repeated_min])
+        rng.shuffle(epoch_indices)
+        return iter(epoch_indices.tolist())
+
+    def __len__(self) -> int:
+        return self.n_majority_epoch + self.n_minority_epoch
+
+
 def get_loss(
     train_df: pd.DataFrame,
     device: Union[torch.device, str],
@@ -122,37 +215,32 @@ def get_loss(
     fold_idx: Optional[int] = None,
     weight_strategy: str = "auto",
     label_smoothing: float = 0.1,
+    effective_class_counts: Optional[Sequence[float]] = None,
 ) -> nn.CrossEntropyLoss:
     """
     Konfiguruje funkcję straty `nn.CrossEntropyLoss(weight=...)` z ważeniem klas.
 
     Obsługuje tryby:
-    - `'auto'`: jeśli podano `class_weights_path`, wczytuje wagi z `class_weights.json`;
-      w przeciwnym razie wylicza łagodne wagi `1 / sqrt(N_c)` znormalizowane do średniej `1.0`.
+    - `'auto'`: jeśli podano `effective_class_counts` (z `BalancedEpochSampler`), wylicza
+      łagodne wagi `1 / sqrt(N_eff)` dopasowane do rozkładu epoki (bez podwójnego ważenia);
+      w przeciwnym razie, jeśli podano `class_weights_path`, wczytuje wagi z `class_weights.json`;
+      w pozostałych przypadkach liczy `1 / sqrt(N_c)` z `train_df['target']`.
     - `'json'`: wczytuje dokładne wagi z `class_weights.json`.
     - `'json_sqrt'`: wczytuje wagi z `class_weights.json` i łagodzi je pierwiastkowo
-      (`sqrt(w) / mean`) – zalecane przy skrajnej nierównowadze ISIC 2024.
-    - `'sqrt'`: wylicza `1 / sqrt(N_c)` bezpośrednio z `train_df['target']`.
-    - `'balanced'`: wylicza `N / (C * N_c)` bezpośrednio z `train_df['target']`.
+      (`sqrt(w) / mean`) – zalecane przy skrajnej nierównowadze bez samplera.
+    - `'sqrt'`: wylicza `1 / sqrt(N_c)` (z `effective_class_counts` lub `train_df['target']`).
+    - `'balanced'`: wylicza `N / (C * N_c)` (z `effective_class_counts` lub `train_df['target']`).
     - `'none'`: brak ważenia klas (`weight=None`).
-
-    Args:
-        train_df (pd.DataFrame): Ramka danych zbioru treningowego (wymagana kolumna `'target'`).
-        device (torch.device lub str): Urządzenie obliczeniowe (CPU/CUDA/MPS).
-        num_classes (int): Liczba klas w modelu.
-        class_weights_path (str lub Path, optional): Opcjonalna ścieżka do `class_weights.json`.
-        fold_idx (int, optional): Indeks foldu do pobrania fold-specyficznych wag z JSON.
-        weight_strategy (str): Strategia ważenia (`'auto'`, `'json'`, `'json_sqrt'`, `'sqrt'`, `'balanced'`, `'none'`).
-        label_smoothing (float): Współczynnik wygładzania etykiet (domyślnie `0.1`).
-
-    Returns:
-        nn.CrossEntropyLoss: Skonfigurowana funkcja straty.
     """
     strategy = weight_strategy.strip().lower()
     if strategy == "none":
         return nn.CrossEntropyLoss(label_smoothing=label_smoothing)
 
-    if strategy in {"json", "json_sqrt"} or (strategy == "auto" and class_weights_path is not None):
+    use_json = strategy in {"json", "json_sqrt"} or (
+        strategy == "auto" and class_weights_path is not None and effective_class_counts is None
+    )
+
+    if use_json:
         if class_weights_path is None:
             raise ValueError(f"Strategia '{strategy}' wymaga podania `class_weights_path`.")
         weights_tensor, _ = load_class_weights_from_json(
@@ -161,28 +249,38 @@ def get_loss(
             num_classes=num_classes,
             dampen_sqrt=(strategy == "json_sqrt"),
         )
-        return nn.CrossEntropyLoss(
-            weight=weights_tensor.to(device),
-            label_smoothing=label_smoothing,
-        )
-
-    counts_series = train_df["target"].value_counts()
-    class_counts = np.array([counts_series.get(c, 1) for c in range(num_classes)], dtype=float)
-
-    if strategy == "balanced":
-        total = float(class_counts.sum())
-        weights = total / (num_classes * class_counts)
-    elif strategy in {"auto", "sqrt"}:
-        weights = 1.0 / np.sqrt(class_counts)
-        weights = weights / np.mean(weights)
+        w_np = weights_tensor.numpy()
     else:
-        raise ValueError(
-            f"Nieznana strategia ważenia klas: '{weight_strategy}'. "
-            "Dozwolone: 'auto', 'json', 'json_sqrt', 'sqrt', 'balanced', 'none'."
+        if effective_class_counts is not None:
+            class_counts = np.maximum(np.asarray(effective_class_counts, dtype=float), 1.0)
+        else:
+            counts_series = train_df["target"].value_counts()
+            class_counts = np.array([counts_series.get(c, 1) for c in range(num_classes)], dtype=float)
+
+        if strategy == "balanced":
+            total = float(class_counts.sum())
+            w_np = total / (num_classes * class_counts)
+        elif strategy in {"auto", "sqrt"}:
+            w_np = 1.0 / np.sqrt(class_counts)
+            w_np = w_np / np.mean(w_np)
+        else:
+            raise ValueError(
+                f"Nieznana strategia ważenia klas: '{weight_strategy}'. "
+                "Dozwolone: 'auto', 'json', 'json_sqrt', 'sqrt', 'balanced', 'none'."
+            )
+        weights_tensor = torch.FloatTensor(w_np)
+
+    if label_smoothing > 0.0 and len(w_np) > 1 and (float(w_np.max()) / max(float(w_np.min()), 1e-12)) > 10.0:
+        print(
+            "[OSTRZEŻENIE] Wykryto silne wagi klas (stosunek max/min > 10x) w połączeniu z "
+            f"label_smoothing={label_smoothing}. Przy ekstremalnej nierównowadze zalecane jest "
+            "--label-smoothing 0.0, aby uniknąć zniekształcenia funkcji straty."
         )
 
-    weights_tensor = torch.FloatTensor(weights).to(device)
-    return nn.CrossEntropyLoss(weight=weights_tensor, label_smoothing=label_smoothing)
+    return nn.CrossEntropyLoss(
+        weight=weights_tensor.to(device),
+        label_smoothing=label_smoothing,
+    )
 
 
 def _unpack_batch(batch: Any) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -284,6 +382,7 @@ class Trainer:
 
         self.best_mcc_overall: float = -float("inf")
         self.best_state_dict: Optional[Dict[str, Any]] = None
+        self.last_oof_data: Optional[Tuple[List[int], List[int], np.ndarray, np.ndarray]] = None
 
     def setup_stage(self, stage: str) -> Tuple[optim.Optimizer, Optional[Any], int, int]:
         """
@@ -467,7 +566,7 @@ class Trainer:
         all_embeddings: List[np.ndarray] = []
 
         with torch.no_grad():
-            for batch in dataloader:
+            for batch in tqdm(dataloader, desc="  Ekstrakcja OOF", leave=False):
                 inputs, labels = _unpack_batch(batch)
                 inputs = inputs.to(self.device, non_blocking=(self.device.type == "cuda"))
 
@@ -605,7 +704,10 @@ class Trainer:
 
         print(f"\nGenerowanie predykcji Out-Of-Fold dla foldu {self.fold_idx}...")
         self.load_best_model()
-        final_y_true, final_y_pred, final_y_prob, _ = self.get_oof_predictions(self.val_loader)
+        final_y_true, final_y_pred, final_y_prob, final_embeddings = self.get_oof_predictions(
+            self.val_loader
+        )
+        self.last_oof_data = (final_y_true, final_y_pred, final_y_prob, final_embeddings)
 
         fold_predictions = {
             "fold": self.fold_idx,

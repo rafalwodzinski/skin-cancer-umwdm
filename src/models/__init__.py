@@ -9,6 +9,7 @@ from src.models.densenet import (
     get_model,
 )
 from src.models.trainer import (
+    BalancedEpochSampler,
     Trainer,
     get_loss,
     load_class_weights_from_json,
@@ -20,6 +21,7 @@ __all__ = [
     "get_model",
     "get_densenet_extractor",
     "extract_embeddings_and_logits",
+    "BalancedEpochSampler",
     "Trainer",
     "get_loss",
     "load_class_weights_from_json",

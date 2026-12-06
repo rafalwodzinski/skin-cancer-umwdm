@@ -315,3 +315,54 @@ def test_generate_mock_oof_parquet_cli(tmp_path):
     assert np.allclose(df[prob_cols].sum(axis=1).to_numpy(), 1.0, atol=1e-4)
     assert len([c for c in df.columns if c.startswith("feat_")]) == 1024
 
+
+def test_balanced_epoch_sampler_and_effective_weights():
+    """
+    Weryfikuje, że BalancedEpochSampler:
+    - zachowuje 100% próbek wszystkich klas mniejszościowych w każdej epoce,
+    - losuje inny podzbiór klasy dominującej w kolejnych epokach bez zwracania,
+    - zwraca spójne efektywne liczności klas dla get_loss (bez podwójnego ważenia).
+    """
+    from src.models.trainer import BalancedEpochSampler
+
+    targets = [0] * 1000 + [1] * 10 + [2] * 5
+    sampler = BalancedEpochSampler(targets, max_majority_ratio=10.0, minority_repeat=2, seed=42)
+
+    assert sampler.is_active is True
+    assert sampler.majority_class == 0
+    assert sampler.n_minority == 15
+    assert sampler.n_minority_epoch == 30
+    assert sampler.n_majority_epoch == 300
+    assert len(sampler) == 330
+
+    epoch1 = list(sampler)
+    epoch2 = list(sampler)
+    assert len(epoch1) == 330
+    assert len(epoch2) == 330
+
+    maj_ep1 = {idx for idx in epoch1 if targets[idx] == 0}
+    maj_ep2 = {idx for idx in epoch2 if targets[idx] == 0}
+    assert len(maj_ep1) == 300
+    assert maj_ep1 != maj_ep2  # świeża losowa podpróbka klasy dominującej w każdej epoce
+
+    # Wszystkie próbki mniejszościowe obecne w obu epokach (powtórzone 2x)
+    min_ep1 = [idx for idx in epoch1 if targets[idx] != 0]
+    assert len(min_ep1) == 30
+    assert set(min_ep1) == set(range(1000, 1015))
+
+    eff_counts = sampler.effective_class_counts(num_classes=3)
+    assert np.allclose(eff_counts, [300.0, 20.0, 10.0])
+
+    criterion = get_loss(
+        train_df=pd.DataFrame({"target": targets}),
+        device="cpu",
+        num_classes=3,
+        weight_strategy="auto",
+        label_smoothing=0.0,
+        effective_class_counts=eff_counts,
+    )
+    expected_w = 1.0 / np.sqrt(eff_counts)
+    expected_w = expected_w / np.mean(expected_w)
+    assert np.allclose(criterion.weight.cpu().numpy(), expected_w, atol=1e-5)
+    assert criterion.label_smoothing == 0.0
+
