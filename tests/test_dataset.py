@@ -1,12 +1,25 @@
+import subprocess
+import sys
+
+import numpy as np
+import pandas as pd
+import pytest
 import torch
+from PIL import Image
 from torch.utils.data import DataLoader
+
 from src.data.dataset import (
     ISICDataset,
+    normalize_rgb_by_brightness,
+    get_pad_to_16_transforms,
+    pad_batch_to_16_collate_fn,
     get_train_transforms,
     get_val_transforms,
     denormalize,
     get_fold_data,
     IMG_SIZE,
+    UNET_IMG_SIZE,
+    PAD_DIVISOR,
     NORM_MEAN,
     NORM_STD,
 )
@@ -84,3 +97,149 @@ def test_get_fold_data_split(mock_dataset_dir):
     assert len(train_df) == len(train_indices)
     assert len(train_loader.dataset) == len(train_indices)
     assert fold_idx not in train_df['nr_podzbioru'].values
+
+
+def test_normalize_rgb_by_brightness_equalizes_and_handles_black():
+    """
+    Sprawdza wyrównywanie oświetlenia RGB przez średnią jasność zdjęcia:
+    - ciemne i jasne zdjęcia o tej samej chromatyczności zostają wyrównane do wspólnej jasności,
+    - proporcje kanałów R:G:B zostają zachowane,
+    - całkowicie czarny obraz (same zera) nie produkuje NaN ani Inf.
+    """
+    dark_img = np.full((32, 32, 3), [40, 30, 20], dtype=np.uint8)
+    bright_img = np.full((32, 32, 3), [120, 90, 60], dtype=np.uint8)
+
+    norm_dark = normalize_rgb_by_brightness(dark_img, target_brightness=120.0)
+    norm_bright = normalize_rgb_by_brightness(bright_img, target_brightness=120.0)
+
+    assert norm_dark.dtype == np.uint8
+    assert norm_bright.dtype == np.uint8
+    assert np.allclose(norm_dark.mean(), 120.0, atol=2.0)
+    assert np.allclose(norm_bright.mean(), 120.0, atol=2.0)
+    # Te same proporcje R:G:B -> identyczny znormalizowany wynik
+    assert np.allclose(norm_dark.astype(float), norm_bright.astype(float), atol=1.0)
+
+    black_img = np.zeros((16, 16, 3), dtype=np.uint8)
+    norm_black = normalize_rgb_by_brightness(black_img)
+    assert norm_black.shape == (16, 16, 3)
+    assert not np.isnan(norm_black).any()
+    assert int(norm_black.sum()) == 0
+
+
+@pytest.mark.parametrize("shape", [(137, 137), (180, 250), (310, 195), (95, 143), (400, 300)])
+def test_get_pad_to_16_transforms_divisibility_and_no_stretch(shape):
+    """
+    Weryfikuje bezpieczny Resize po najdłuższym boku + czarny padding do wielokrotności 16
+    zarówno w trybie stałego kwadratu (max_size=300 -> 304x304), jak i minimalnym (pad_to_square=False).
+    """
+    h, w = shape
+    img = np.full((h, w, 3), 200, dtype=np.uint8)
+
+    tf_sq = get_pad_to_16_transforms(max_size=300, pad_divisor=16, pad_to_square=True)
+    out_sq = tf_sq(image=img)["image"]
+    assert out_sq.shape == (3, 304, 304)
+    assert out_sq.shape[1] % 16 == 0 and out_sq.shape[2] % 16 == 0
+    assert not torch.isnan(out_sq).any()
+
+    # Dla niekwadratowego obrazu w trybie bez normalizacji sprawdzamy obecność czarnych ramek (0)
+    if h != w:
+        tf_vis = get_pad_to_16_transforms(
+            max_size=256, pad_divisor=16, pad_to_square=True, normalize=False, to_tensor=False
+        )
+        padded_vis = tf_vis(image=img)["image"]
+        assert padded_vis.shape == (256, 256, 3)
+        # Krótszy bok musi mieć czarne ramki na krawędzi (brak rozciągania obrazu)
+        assert int(padded_vis.min()) == 0
+
+    tf_dyn = get_pad_to_16_transforms(max_size=256, pad_divisor=16, pad_to_square=False)
+    out_dyn = tf_dyn(image=img)["image"]
+    assert out_dyn.shape[1] % 16 == 0 and out_dyn.shape[2] % 16 == 0
+    assert not torch.isnan(out_dyn).any()
+
+
+def test_isic_dataset_multimodal_clinical_and_masks(tmp_path):
+    """
+    Weryfikuje ISICDataset w trybie Issue #15:
+    - opcjonalne maski segmentacyjne z `masks_dir`,
+    - zwracanie tensora obrazu, (opcjonalnie) maski, tensora metadanych klinicznych i etykiety,
+    - wymiary podzielne przez 16 i brak NaNów (nawet przy brakach w metadanych).
+    """
+    img_dir = tmp_path / "images"
+    mask_dir = tmp_path / "masks"
+    img_dir.mkdir()
+    mask_dir.mkdir()
+
+    shapes = [(137, 137), (180, 250), (310, 195), (95, 143)]
+    rows = []
+    rng = np.random.default_rng(7)
+    for i, (h, w) in enumerate(shapes):
+        isic_id = f"ISIC_{i:06d}"
+        Image.fromarray(rng.integers(20, 230, size=(h, w, 3), dtype=np.uint8)).save(img_dir / f"{isic_id}.jpg")
+        mask = np.zeros((h, w), dtype=np.uint8)
+        mask[h // 4 : 3 * h // 4, w // 4 : 3 * w // 4] = 255
+        Image.fromarray(mask).save(mask_dir / f"{isic_id}.png")
+        rows.append({
+            "isic_id": isic_id,
+            "age_approx": np.nan if i == 2 else float(40 + i * 10),
+            "age_is_missing": 1 if i == 2 else 0,
+            "sex": "male" if i % 2 == 0 else "female",
+            "sex_is_missing": 0,
+            "target": i % 3,
+        })
+
+    df = pd.DataFrame(rows)
+    tf = get_pad_to_16_transforms(max_size=UNET_IMG_SIZE, pad_divisor=PAD_DIVISOR, pad_to_square=True)
+
+    # 1. Bez masek: (image, clinical, label)
+    ds_no_mask = ISICDataset(dataframe=df, root_dir=img_dir, transform=tf)
+    loader_no_mask = DataLoader(ds_no_mask, batch_size=4, shuffle=False)
+    imgs, clin, lbls = next(iter(loader_no_mask))
+
+    assert imgs.shape == (4, 3, UNET_IMG_SIZE, UNET_IMG_SIZE)
+    assert imgs.shape[2] % 16 == 0 and imgs.shape[3] % 16 == 0
+    assert clin.shape == (4, 4)
+    assert clin.dtype == torch.float32
+    assert lbls.shape == (4,)
+    assert not torch.isnan(imgs).any()
+    assert not torch.isnan(clin).any()
+
+    # 2. Z maskami: (image, mask, clinical, label)
+    ds_with_mask = ISICDataset(dataframe=df, root_dir=img_dir, masks_dir=mask_dir, transform=tf)
+    loader_with_mask = DataLoader(ds_with_mask, batch_size=4, shuffle=False)
+    imgs_m, masks_m, clin_m, lbls_m = next(iter(loader_with_mask))
+
+    assert imgs_m.shape == (4, 3, UNET_IMG_SIZE, UNET_IMG_SIZE)
+    assert masks_m.shape == (4, 1, UNET_IMG_SIZE, UNET_IMG_SIZE)
+    assert masks_m.shape[2] % 16 == 0 and masks_m.shape[3] % 16 == 0
+    assert float(masks_m.min()) >= 0.0 and float(masks_m.max()) <= 1.0
+    assert not torch.isnan(masks_m).any()
+    assert clin_m.shape == (4, 4)
+    assert lbls_m.shape == (4,)
+
+    # 3. Zmienne proporcje (pad_to_square=False) + pad_batch_to_16_collate_fn
+    tf_dyn = get_pad_to_16_transforms(max_size=256, pad_divisor=16, pad_to_square=False)
+    ds_dyn = ISICDataset(dataframe=df, root_dir=img_dir, masks_dir=mask_dir, transform=tf_dyn)
+    loader_dyn = DataLoader(ds_dyn, batch_size=4, shuffle=False, collate_fn=pad_batch_to_16_collate_fn)
+    d_imgs, d_masks, d_clin, d_lbls = next(iter(loader_dyn))
+
+    assert d_imgs.shape[0] == 4 and d_imgs.shape[1] == 3
+    assert d_imgs.shape[2] % 16 == 0 and d_imgs.shape[3] % 16 == 0
+    assert d_masks.shape[2:] == d_imgs.shape[2:]
+    assert not torch.isnan(d_imgs).any()
+    assert not torch.isnan(d_masks).any()
+
+
+def test_cli_python_m_src_data_dataset_dod():
+    """
+    Weryfikacja DoD dla Issue #15:
+    `python -m src.data.dataset` kończy się kodem 0 i drukuje kształt batcha
+    podzielny przez 16 oraz potwierdzenie braku NaNów.
+    """
+    result = subprocess.run(
+        [sys.executable, "-m", "src.data.dataset"],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, f"Błąd python -m src.data.dataset: {result.stderr}"
+    assert "H%16=0, W%16=0" in result.stdout
+    assert "Brak NaNów: images=True, clinical=True, labels=True" in result.stdout
