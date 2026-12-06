@@ -21,3 +21,4 @@ dependencies:
     - scikit-posthocs
     - python-dotenv
     - kaggle>=2.0.0
+    - albumentations>=1.4.0
