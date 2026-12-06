@@ -22,3 +22,6 @@ dependencies:
     - python-dotenv
     - kaggle>=2.0.0
     - albumentations>=1.4.0
+    - opencv-python-headless
+    - timm>=1.0.0
+    - pyarrow>=15.0.0

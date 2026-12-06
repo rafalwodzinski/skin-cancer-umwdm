@@ -34,26 +34,33 @@ skin-cancer-umwdm/
 │   ├── __init__.py
 │   ├── data/
 │   │   ├── __init__.py
-│   │   ├── dataset.py        # Klasa ISICDataset, transformacje, get_fold_data
-│   │   └── download_data.py  # Pobieranie surowych danych / metadanych ISIC 2024 z Kaggle API
+│   │   ├── augmentations.py  # Potoki augmentacji Albumentations (klasyfikacja + U-Net)
+│   │   ├── dataset.py        # Klasa ISICDataset (obrazy, maski, metadane), padding do 16
+│   │   ├── download_data.py  # Pobieranie surowych danych / metadanych ISIC 2024 z Kaggle API
+│   │   ├── prepare_splits.py # StratifiedGroupKFold (zero-leakage), imputacja MNAR, wagi klas
+│   │   └── visualize_augmentations.py # Podgląd transformacji Albumentations
 │   ├── models/
 │   │   ├── __init__.py
-│   │   ├── densenet.py       # Architektura DenseNet-121, ekstraktor cech
-│   │   └── trainer.py        # Klasa Trainer (dwuetapowy trening, early stopping, get_loss)
+│   │   ├── densenet.py       # Architektura DenseNet-121 (timm), ekstraktor 1024 cech
+│   │   ├── extract_features.py # Eksport OOF .parquet (1024 cechy + prawdopodobieństwa + image_id)
+│   │   └── trainer.py        # Klasa Trainer (AMP, CrossEntropyLoss z wagami, CSVLogger)
 │   └── utils/
 │       ├── __init__.py
 │       ├── artifact_sync.py  # Synchronizacja (download/upload) artefaktów modeli z Kaggle
 │       ├── device_check.py   # Weryfikacja akceleratora sprzętowego (CUDA / MPS / CPU)
-│       └── metrics.py        # Obliczanie metryk (specyficzność, MCC, czułość, precyzja, acc)
+│       ├── logger.py         # Eksport modułu CSVLogger
+│       └── metrics.py        # Metryki medyczne (MCC, F1, ROC-AUC, PR-AUC, czułość MEL)
 │
 ├── tests/                    # Pakiet testów jednostkowych (pytest)
 │   ├── __init__.py
 │   ├── conftest.py           # Fixtury (syntetyczne obrazy, ramki metadanych)
+│   ├── test_augmentations.py # Testy potoków Albumentations
 │   ├── test_data_infrastructure.py # Testy infrastruktury danych, Kaggle API i akceleratorów
-│   ├── test_dataset.py       # Testy kształtu tensorów Dataset/DataLoader i podziału foldów
-│   ├── test_densenet.py      # Testy forward pass na dummy tensorze i ekstraktora
-│   ├── test_metrics.py       # Weryfikacja obliczeń matematycznych metryk diagnostycznych
-│   └── test_trainer.py       # Testy funkcji get_loss, setup_stage oraz pętli CLI
+│   ├── test_dataset.py       # Testy kształtu tensorów, paddingu do 16 i masek
+│   ├── test_densenet.py      # Testy timm DenseNet-121 i ekstraktora 1024 cech
+│   ├── test_metrics.py       # Weryfikacja metryk medycznych i CSVLoggera
+│   ├── test_prepare_splits.py # Testy zero-leakage StratifiedGroupKFold i wag klas
+│   └── test_trainer.py       # Testy CrossEntropyLoss z JSON, Trainera, CLI i eksportu OOF .parquet
 │
 ├── figures/                  # Wykresy i wizualizacje wygenerowane podczas badań
 │   ├── eda/                  # Wykresy z EDA klinicznej ISIC 2024 (.png)
@@ -222,38 +229,60 @@ pytest -v
 
 ---
 
-## 🚀 Uruchamianie treningu (`train.py`)
+## 🚀 Przygotowanie podziałów, trening bazowy (`train.py`) i eksport OOF `.parquet`
 
-Punkt wejścia `train.py` pozwala na uruchomienie treningu dowolnego foldu walidacji krzyżowej z poziomu terminala.
+### Krok 1: Przygotowanie podziałów `StratifiedGroupKFold` i wag klas (`prepare_splits.py`)
 
-### Przykłady wywołań:
-
-#### 1. Standardowy trening foldu 0:
 ```bash
-python train.py --fold 0 --metadata-path ISIC_metadata_processed.csv --images-dir images_processed
+# Rekomendowany podział wieloklasowy ISIC 2024 (iddx_2 + klasa 'Benign (unspecified)' -> 7 klas, ~401 tys. zdjęć):
+python src/data/prepare_splits.py --target-col iddx_2 --min-samples 50 --fill-missing-benign
+
+# Alternatywnie podział 3-klasowy na kategoriach głównych iddx_1:
+# python src/data/prepare_splits.py --target-col iddx_1 --min-samples 50
 ```
 
-#### 2. Trening wybranego foldu (np. fold 2) z dostosowanymi hiperparametrami:
+Skrypt zapisuje `data/processed/splits_metadata.csv` oraz `data/processed/class_weights.json`.
+
+### Krok 2: Trening klasyfikatora bazowego DenseNet-121 (`train.py`)
+
+Punkt wejścia `train.py` trenuje model `timm` (`densenet121`) z ochroną VRAM (`torch.amp.autocast`), ważoną funkcją straty `CrossEntropyLoss(weight=...)` (z `class_weights.json`) oraz logowaniem co epokę przez `CSVLogger`. Po zakończeniu treningu zapisuje model **`models/densenet121.pth`**, log **`metrics_history_fold_{k}.csv`**, macierz pomyłek **`confusion_matrix_fold_{k}.png`** oraz plik Out-Of-Fold **`oof_densenet121_fold_{k}.parquet`** (1024 cechy + prawdopodobieństwa + `image_id`).
+
+#### 1. Standardowy trening foldu 0 (ISIC 2024):
 ```bash
+# Przy pełnym zbiorze 401 tys. zdjęć zalecana jest strategia `json_sqrt` (łagodzenie ekstremalnych wag klas):
 python train.py \
-    --fold 2 \
-    --metadata-path data/ISIC_metadata_processed.csv \
-    --images-dir data/images_processed \
-    --output-dir results \
-    --batch-size 32 \
-    --warmup-epochs 10 \
-    --finetune-epochs 40 \
-    --device cuda
+    --fold 0 \
+    --metadata-path data/processed/splits_metadata.csv \
+    --images-dir data/raw/ISIC_2024_Training_Input \
+    --output-dir models \
+    --weight-strategy json_sqrt \
+    --batch-size 64
 ```
 
-#### 3. Szybka weryfikacja przepływu (Dry-Run / Smoke Test):
+#### 2. Szybka weryfikacja przepływu (Dry-Run / Smoke Test):
 ```bash
 python train.py \
-    --metadata-path ISIC_metadata_processed.csv \
-    --images-dir images_processed \
+    --metadata-path data/processed/splits_metadata.csv \
+    --images-dir data/raw/ISIC_2024_Training_Input \
+    --output-dir models \
     --dry-run \
     --no-pretrained \
     --batch-size 4
+```
+
+### Krok 3: Samodzielna ekstrakcja cech OOF lub generacja mocka `.parquet` (`extract_features.py`)
+
+```bash
+# Ekstrakcja 1024 cech i prawdopodobieństw OOF z gotowego checkpointu:
+python -m src.models.extract_features \
+    --weights-path models/densenet121.pth \
+    --metadata-path data/processed/splits_metadata.csv \
+    --images-dir data/raw/ISIC_2024_Training_Input \
+    --fold 0 \
+    --output-path models/oof_densenet121_fold_0.parquet
+
+# Wygenerowanie pliku mock .parquet (odblokowuje pracę nad Late Fusion i XAI przed treningiem GPU):
+python -m src.models.extract_features --mock --output-path models/oof_densenet121_mock.parquet
 ```
 
 ### Dostępne parametry CLI (`train.py --help`):
@@ -261,9 +290,13 @@ python train.py \
 | Parametr | Typ | Wartość domyślna | Opis |
 | :--- | :--- | :--- | :--- |
 | `--fold` | `int` | `0` | Indeks foldu walidacji krzyżowej (0..4) |
-| `--metadata-path` | `str` | `ISIC_metadata_processed.csv` | Ścieżka do przetworzonego pliku CSV z metadanymi |
-| `--images-dir` | `str` | `images_processed` | Ścieżka do katalogu z przetworzonymi obrazami |
-| `--output-dir` | `str` | `results` | Katalog do zapisu wag modeli `.pth` i raportów JSON |
+| `--metadata-path` | `str` | `data/processed/splits_metadata.csv` | Ścieżka do przetworzonego pliku CSV z metadanymi |
+| `--class-weights-path` | `str` | auto (`class_weights.json`) | Ścieżka do pliku `class_weights.json` (wykrywany automatycznie obok CSV) |
+| `--weight-strategy` | `str` | `auto` | Strategia wag klas (`auto`, `json`, `json_sqrt`, `sqrt`, `balanced`, `none`) |
+| `--label-smoothing` | `float` | `0.1` | Wygładzanie etykiet w `CrossEntropyLoss` |
+| `--images-dir` | `str` | `data/raw/ISIC_2024_Training_Input` | Ścieżka do katalogu z obrazami |
+| `--output-dir` | `str` | `models` | Katalog zapisu `densenet121.pth`, logów CSV, OOF `.parquet` i JSON |
+| `--img-size` | `int` | `256` | Rozmiar boku obrazu (dopełniany do wielokrotności 16) |
 | `--batch-size` | `int` | `64` | Wielkość partii danych |
 | `--num-workers` | `int` | `2` | Liczba procesów ładujących DataLoader |
 | `--warmup-epochs` | `int` | `10` | Liczba epok w etapie 1 (trening samej głowicy) |
@@ -276,7 +309,9 @@ python train.py \
 | `--seed` | `int` | `42` | Ziarno losowości dla reprodukowalności |
 | `--device` | `str` | `None` (auto) | Urządzenie obliczeniowe (`cuda`, `mps`, `cpu`) |
 | `--no-pretrained` | `flag` | `False` | Inicjalizacja losowa zamiast wag ImageNet |
-| `--dry-run` | `flag` | `False` | Uruchamia po 1 epoce testowej w celu weryfikacji pipeline'u |
+| `--dry-run` | `flag` | `False` | Uruchamia po 1 epoce testowej (max 2 batche) w celu weryfikacji pipeline'u |
+| `--max-batches` | `int` | `None` | Opcjonalny limit batchy na epokę |
+| `--skip-oof-parquet` | `flag` | `False` | Pomija eksport pliku OOF `.parquet` po treningu |
 
 ---
 

@@ -45,6 +45,11 @@ def test_classification_train_transforms_structure_and_output():
     assert out.shape == (3, IMG_SIZE, IMG_SIZE)
     assert out.dtype == torch.float32
 
+    # Weryfikacja skalowania w dół dla obrazów większych niż img_size (bez błędu stack w batchu)
+    large_img = create_synthetic_lesion_image(height=450, width=320, seed=9)
+    large_out = pipeline(image=large_img)["image"]
+    assert large_out.shape == (3, IMG_SIZE, IMG_SIZE)
+
 
 @pytest.mark.parametrize("split", ["val", "test"])
 def test_classification_val_test_transforms_deterministic_dod(split):

@@ -58,6 +58,25 @@ def test_filter_classes_by_min_count():
         filter_classes_by_min_count(df, target_col="iddx_1", min_samples=100)
 
 
+def test_filter_classes_fill_missing_benign_keeps_benign_only():
+    df = pd.DataFrame({
+        "isic_id": [f"ID_{i}" for i in range(10)],
+        "iddx_1": ["Benign"] * 6 + ["Malignant"] * 4,
+        "iddx_2": [np.nan] * 4 + ["Nevus"] * 2 + ["Melanoma"] * 3 + [np.nan],
+    })
+
+    filtered = filter_classes_by_min_count(
+        df,
+        target_col="iddx_2",
+        min_samples=2,
+        fill_missing_label="Benign (unspecified)",
+    )
+    # 4 braki z Benign dostają etykietę 'Benign (unspecified)', a 1 brak z Malignant zostaje odrzucony
+    assert len(filtered) == 9
+    assert set(filtered["iddx_2"].unique()) == {"Benign (unspecified)", "Nevus", "Melanoma"}
+    assert (filtered["iddx_2"] == "Benign (unspecified)").sum() == 4
+
+
 def test_stratified_group_splits_zero_leakage_dod():
     """
     Weryfikacja DoD dla issue #14:
