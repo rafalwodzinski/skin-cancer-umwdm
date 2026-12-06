@@ -124,6 +124,194 @@ def test_cli_train_dry_run(mock_dataset_dir, tmp_path):
     # Weryfikacja czy powstały pliki wynikowe
     history_file = out_dir / "DenseNet-121_wyniki_treningu_fold_0.json"
     preds_file = out_dir / "DenseNet-121_predykcje_fold_0.json"
+    model_file = out_dir / "densenet121.pth"
+    csv_log_file = out_dir / "metrics_history_fold_0.csv"
+    oof_file = out_dir / "oof_densenet121_fold_0.parquet"
     assert history_file.exists()
     assert preds_file.exists()
+    assert model_file.exists()
+    assert csv_log_file.exists()
+    assert oof_file.exists()
+
+
+def test_get_loss_loads_fold_weights_from_json(tmp_path):
+    """
+    Weryfikuje ładowanie fold-specyficznych wag klas z `class_weights.json`
+    do `CrossEntropyLoss(weight=...)` (zarówno surowych, jak i łagodzonych `json_sqrt`).
+    """
+    import json
+    from src.models.trainer import load_class_weights_from_json
+
+    weights_json = tmp_path / "class_weights.json"
+    payload = {
+        "strategy": "balanced",
+        "class_to_idx": {"Benign": 0, "Indeterminate": 1, "Malignant": 2},
+        "weights_by_class": {"Benign": 0.4, "Indeterminate": 100.0, "Malignant": 25.0},
+        "weights_by_index": {"0": 0.4, "1": 100.0, "2": 25.0},
+        "weights_per_fold": {
+            "fold_0": {"Benign": 0.5, "Indeterminate": 64.0, "Malignant": 16.0},
+        },
+    }
+    weights_json.write_text(json.dumps(payload), encoding="utf-8")
+
+    w_tensor, names = load_class_weights_from_json(weights_json, fold_idx=0)
+    assert names == ["Benign", "Indeterminate", "Malignant"]
+    assert np.allclose(w_tensor.numpy(), [0.5, 64.0, 16.0], atol=1e-5)
+
+    train_df = pd.DataFrame({"target": [0, 0, 1, 2]})
+    criterion = get_loss(
+        train_df=train_df,
+        device="cpu",
+        num_classes=3,
+        class_weights_path=weights_json,
+        fold_idx=0,
+        weight_strategy="json",
+    )
+    assert isinstance(criterion, nn.CrossEntropyLoss)
+    assert np.allclose(criterion.weight.cpu().numpy(), [0.5, 64.0, 16.0], atol=1e-5)
+
+    criterion_sqrt = get_loss(
+        train_df=train_df,
+        device="cpu",
+        num_classes=3,
+        class_weights_path=weights_json,
+        fold_idx=0,
+        weight_strategy="json_sqrt",
+    )
+    expected_sqrt = np.sqrt([0.5, 64.0, 16.0])
+    expected_sqrt = expected_sqrt / np.mean(expected_sqrt)
+    assert np.allclose(criterion_sqrt.weight.cpu().numpy(), expected_sqrt, atol=1e-5)
+
+
+def test_cli_train_isic2024_schema_and_oof_parquet_dod(tmp_path):
+    """
+    Weryfikuje pełny przepływ treningowy na schemacie ISIC 2024 (3 klasy, splits_metadata.csv,
+    class_weights.json, 3-krotkowy ISICDataset, CSVLogger, densenet121.pth, OOF .parquet z 1024 cechami).
+    """
+    import csv
+    import json
+    import subprocess
+    import sys
+    from PIL import Image
+
+    img_dir = tmp_path / "images"
+    img_dir.mkdir()
+
+    rng = np.random.default_rng(42)
+    class_names = ["Benign", "Indeterminate", "Malignant"]
+    rows = []
+    for i in range(18):
+        isic_id = f"ISIC_2024_{i:06d}"
+        arr = rng.integers(20, 230, size=(120, 150, 3), dtype=np.uint8)
+        Image.fromarray(arr).save(img_dir / f"{isic_id}.jpg")
+        cls_idx = i % 3
+        group_id = i // 2  # 2 zdjęcia na tego samego pacjenta/zmianę -> zawsze w jednym foldzie
+        is_test = group_id >= 6
+        rows.append({
+            "isic_id": isic_id,
+            "patient_id": f"PAT_{group_id:03d}",
+            "lesion_id": f"LES_{group_id:03d}",
+            "iddx_1": class_names[cls_idx],
+            "target": cls_idx,
+            "age_approx": 55.0 if i % 4 != 0 else np.nan,
+            "age_is_missing": 1 if i % 4 == 0 else 0,
+            "sex": "male" if i % 2 == 0 else "female",
+            "sex_is_missing": 0,
+            "split": "test" if is_test else "train_val",
+            "fold": -1 if is_test else (group_id % 3),
+        })
+
+    meta_path = tmp_path / "splits_metadata.csv"
+    pd.DataFrame(rows).to_csv(meta_path, index=False)
+
+    weights_path = tmp_path / "class_weights.json"
+    weights_payload = {
+        "strategy": "balanced",
+        "class_to_idx": {"Benign": 0, "Indeterminate": 1, "Malignant": 2},
+        "weights_by_class": {"Benign": 1.0, "Indeterminate": 2.0, "Malignant": 3.0},
+        "weights_by_index": {"0": 1.0, "1": 2.0, "2": 3.0},
+        "weights_per_fold": {
+            "fold_0": {"Benign": 1.0, "Indeterminate": 2.0, "Malignant": 3.0},
+        },
+    }
+    weights_path.write_text(json.dumps(weights_payload), encoding="utf-8")
+
+    out_dir = tmp_path / "models_out"
+    cmd = [
+        sys.executable,
+        "train.py",
+        "--metadata-path", str(meta_path),
+        "--class-weights-path", str(weights_path),
+        "--images-dir", str(img_dir),
+        "--output-dir", str(out_dir),
+        "--fold", "0",
+        "--img-size", "128",
+        "--batch-size", "4",
+        "--num-workers", "0",
+        "--dry-run",
+        "--no-pretrained",
+        "--device", "cpu",
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    assert result.returncode == 0, f"Błąd CLI train.py (ISIC 2024): {result.stderr}\n{result.stdout}"
+
+    # 1. Plik modelu densenet121.pth (DoD)
+    model_file = out_dir / "densenet121.pth"
+    assert model_file.exists() and model_file.stat().st_size > 0
+
+    # 2. CSVLogger z metrykami dla 2 epok (1 warmup + 1 finetune)
+    csv_log = out_dir / "metrics_history_fold_0.csv"
+    assert csv_log.exists()
+    with open(csv_log, mode="r", encoding="utf-8") as f:
+        csv_rows = list(csv.DictReader(f))
+    assert len(csv_rows) == 2
+    assert "train_loss" in csv_rows[0]
+    assert "mcc" in csv_rows[0]
+    assert "pr_auc_macro" in csv_rows[0]
+
+    # 3. Macierz pomyłek PNG
+    assert (out_dir / "confusion_matrix_fold_0.png").exists()
+
+    # 4. Plik OOF .parquet z image_id, prawdopodobieństwami i 1024 cechami
+    oof_path = out_dir / "oof_densenet121_fold_0.parquet"
+    assert oof_path.exists()
+    oof_df = pd.read_parquet(oof_path)
+    assert len(oof_df) == 4  # 12 próbek train_val (6 pacjentów x 2) -> 4 próbki w foldzie 0
+    assert "image_id" in oof_df.columns
+    assert "fold" in oof_df.columns
+    assert "y_true" in oof_df.columns
+    assert "pred_class" in oof_df.columns
+    prob_cols = ["prob_Benign", "prob_Indeterminate", "prob_Malignant"]
+    assert all(c in oof_df.columns for c in prob_cols)
+    assert np.allclose(oof_df[prob_cols].sum(axis=1).to_numpy(), 1.0, atol=1e-4)
+    feat_cols = [f"feat_{i}" for i in range(1024)]
+    assert all(c in oof_df.columns for c in feat_cols)
+    assert not oof_df[feat_cols].isna().any().any()
+
+
+def test_generate_mock_oof_parquet_cli(tmp_path):
+    """
+    Weryfikuje generowanie gotowego mock pliku OOF `.parquet` przez CLI `src.models.extract_features --mock`.
+    """
+    import subprocess
+    import sys
+
+    out_file = tmp_path / "oof_densenet121_mock.parquet"
+    cmd = [
+        sys.executable,
+        "-m", "src.models.extract_features",
+        "--mock",
+        "--mock-samples", "30",
+        "--class-names", "Benign", "Indeterminate", "Malignant",
+        "--output-path", str(out_file),
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    assert result.returncode == 0, f"Błąd CLI extract_features --mock: {result.stderr}"
+
+    df = pd.read_parquet(out_file)
+    assert len(df) == 30
+    assert "image_id" in df.columns
+    prob_cols = ["prob_Benign", "prob_Indeterminate", "prob_Malignant"]
+    assert np.allclose(df[prob_cols].sum(axis=1).to_numpy(), 1.0, atol=1e-4)
+    assert len([c for c in df.columns if c.startswith("feat_")]) == 1024
 

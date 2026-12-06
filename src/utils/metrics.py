@@ -187,12 +187,19 @@ def compute_medical_metrics(
     # 3. Specyficzność (Specificity One-vs-Rest macro)
     spec_macro = calculate_specificity(y_true_arr, y_pred_arr, num_classes=num_classes)
 
-    # 4. Czułość dla czerniaka (MEL)
+    # 4. Czułość dla czerniaka (MEL) lub klasy złośliwej (Malignant / Melanoma w ISIC 2024)
     if "MEL" in class_names_list:
         mel_idx = class_names_list.index("MEL")
         sens_mel = float(recall_per_class[mel_idx])
     else:
-        sens_mel = 0.0
+        mel_candidates = [
+            i for i, name in enumerate(class_names_list)
+            if "melanoma" in str(name).lower() or str(name).strip().lower() == "malignant"
+        ]
+        if mel_candidates:
+            sens_mel = float(np.mean([recall_per_class[i] for i in mel_candidates]))
+        else:
+            sens_mel = 0.0
 
     # 5. F1-macro
     f1 = f1_score(

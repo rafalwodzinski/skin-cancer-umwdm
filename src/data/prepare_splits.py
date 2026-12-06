@@ -68,14 +68,19 @@ def filter_classes_by_min_count(
     df: pd.DataFrame,
     target_col: str = "iddx_1",
     min_samples: int = 50,
+    fill_missing_label: Optional[str] = None,
 ) -> pd.DataFrame:
     """
     Zostawia wyłącznie klasy, których liczność wynosi co najmniej `min_samples`.
 
     Args:
         df (pd.DataFrame): Ramka metadanych.
-        target_col (str): Nazwa kolumny z etykietą klasy (np. `'iddx_1'` lub `'iddx_3'`).
+        target_col (str): Nazwa kolumny z etykietą klasy (np. `'iddx_1'`, `'iddx_2'` lub `'iddx_3'`).
         min_samples (int): Minimalna wymagana liczba przykładów w klasie.
+        fill_missing_label (str, optional): Jeśli podano (np. `'Benign (unspecified)'`),
+            uzupełnia braki w `target_col` tą etykietą (dla rekordów `iddx_1 == 'Benign'`,
+            jeśli kolumna `iddx_1` istnieje), zachowując wszystkie zdjęcia łagodne w treningu
+            wieloklasowym.
 
     Returns:
         pd.DataFrame: Przefiltrowana kopia ramki danych (ze zresetowanym indeksem).
@@ -86,7 +91,17 @@ def filter_classes_by_min_count(
     if target_col not in df.columns:
         raise ValueError(f"Brak kolumny docelowej '{target_col}' w ramce danych.")
 
-    valid_df = df.dropna(subset=[target_col]).copy()
+    work_df = df.copy()
+    if fill_missing_label is not None:
+        if "iddx_1" in work_df.columns and target_col != "iddx_1":
+            benign_missing_mask = work_df[target_col].isna() & (
+                work_df["iddx_1"].astype(str).str.strip() == "Benign"
+            )
+            work_df.loc[benign_missing_mask, target_col] = fill_missing_label
+        else:
+            work_df[target_col] = work_df[target_col].fillna(fill_missing_label)
+
+    valid_df = work_df.dropna(subset=[target_col]).copy()
     counts = valid_df[target_col].value_counts()
     valid_classes = counts[counts >= min_samples].index.tolist()
 
@@ -391,6 +406,8 @@ def run_split_pipeline(
     n_splits: int = 5,
     test_splits: int = 5,
     random_state: int = 42,
+    fill_missing_benign: bool = False,
+    missing_benign_label: str = "Benign (unspecified)",
 ) -> Tuple[Path, Path]:
     """
     Uruchamia kompletny potok przygotowania podziałów i zapisu artefaktów:
@@ -404,7 +421,12 @@ def run_split_pipeline(
     df = load_raw_isic_metadata(raw_dir)
     print(f"[INFO] Wczytano {len(df):,} rekordów.")
 
-    filtered_df = filter_classes_by_min_count(df, target_col=target_col, min_samples=min_samples)
+    filtered_df = filter_classes_by_min_count(
+        df,
+        target_col=target_col,
+        min_samples=min_samples,
+        fill_missing_label=(missing_benign_label if fill_missing_benign else None),
+    )
     print(
         f"[INFO] Po filtrowaniu (min_samples={min_samples}, target='{target_col}'): "
         f"{len(filtered_df):,} rekordów, klasy: {filtered_df[target_col].value_counts().to_dict()}"
@@ -531,6 +553,17 @@ def parse_args() -> argparse.Namespace:
         default=42,
         help="Ziarno losowości (domyślnie: 42).",
     )
+    parser.add_argument(
+        "--fill-missing-benign",
+        action="store_true",
+        help="Zachowuje nieopisane zmiany łagodne (NaN w iddx_2/iddx_3) jako osobną klasę 'Benign (unspecified)'.",
+    )
+    parser.add_argument(
+        "--missing-benign-label",
+        type=str,
+        default="Benign (unspecified)",
+        help="Nazwa klasy dla nieopisanych zmian łagodnych przy --fill-missing-benign.",
+    )
     return parser.parse_args()
 
 
@@ -544,6 +577,8 @@ def main() -> None:
         n_splits=args.n_splits,
         test_splits=args.test_splits,
         random_state=args.seed,
+        fill_missing_benign=args.fill_missing_benign,
+        missing_benign_label=args.missing_benign_label,
     )
 
 

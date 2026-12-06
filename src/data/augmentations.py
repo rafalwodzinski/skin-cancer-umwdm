@@ -58,12 +58,13 @@ def get_classification_transforms(
         )
 
     transforms_list = [
+        A.LongestMaxSize(max_size=img_size),
         A.PadIfNeeded(
             min_height=img_size,
             min_width=img_size,
             border_mode=cv2.BORDER_CONSTANT,
             fill=0,
-        )
+        ),
     ]
 
     if split_lower == "train":
@@ -131,13 +132,16 @@ def get_unet_preprocessing_transforms(
     ]
 
     if img_size is not None:
-        transforms_list.append(
-            A.PadIfNeeded(
-                min_height=img_size,
-                min_width=img_size,
-                border_mode=cv2.BORDER_CONSTANT,
-                fill=0,
-            )
+        transforms_list.extend(
+            [
+                A.LongestMaxSize(max_size=img_size),
+                A.PadIfNeeded(
+                    min_height=img_size,
+                    min_width=img_size,
+                    border_mode=cv2.BORDER_CONSTANT,
+                    fill=0,
+                ),
+            ]
         )
 
     if normalize:

@@ -1,32 +1,59 @@
 #!/usr/bin/env python3
 """
-Główny skrypt CLI do uruchamiania treningu zadanego foldu modelu DenseNet-121
-na zbiorze obrazów dermatologicznych ISIC 2019.
+Główny skrypt CLI do uruchamiania treningu klasyfikatora bazowego DenseNet-121 (`timm`)
+na zbiorze obrazów dermatologicznych ISIC 2024 (oraz z kompatybilnością wsteczną dla ISIC 2019).
+
+Po treningu automatycznie:
+1. Zapisuje najlepsze wagi modelu (`densenet121.pth` oraz `DenseNet-121_fold{k}.pth`),
+2. Loguje metryki z każdej epoki przez `CSVLogger` (`metrics_history_fold_{k}.csv`),
+3. Generuje macierz pomyłek (`confusion_matrix_fold_{k}.png`),
+4. Eksportuje plik Out-Of-Fold `.parquet` z `image_id`, prawdopodobieństwami klas
+   oraz 1024 cechami (`feat_0..feat_1023`) odblokowując Late Fusion i XAI.
 """
 
 import os
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
 
-import sys
+import argparse
 import json
 import random
-import argparse
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Tuple
 
+import albumentations as A
+from albumentations.pytorch import ToTensorV2
+import cv2
 import numpy as np
 import pandas as pd
 import torch
+from torch.utils.data import DataLoader
 
-from src.data.dataset import get_fold_data, get_train_transforms, get_val_transforms
-from src.models.densenet import get_model, NUM_CLASSES
-from src.models.trainer import Trainer, get_loss
+from src.data.dataset import (
+    ISICDataset,
+    NORM_MEAN,
+    NORM_STD,
+    PAD_DIVISOR,
+    UNET_IMG_SIZE,
+    get_fold_data,
+    get_pad_to_16_transforms,
+)
+from src.data.prepare_splits import get_fold_splits
+from src.models.densenet import get_model
+from src.models.extract_features import (
+    extract_and_save_oof_parquet,
+    extract_image_ids,
+)
+from src.models.trainer import Trainer, get_loss, load_class_weights_from_json
+from src.utils.device_check import get_device
+from src.utils.logger import CSVLogger
+from src.utils.metrics import plot_confusion_matrix
 
 
 def set_seed(seed: int = 42) -> None:
     """Ustawia ziarno losowości dla pełnej reprodukowalności wyników."""
     random.seed(seed)
-    os.environ['PYTHONHASHSEED'] = str(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -35,109 +62,268 @@ def set_seed(seed: int = 42) -> None:
         torch.backends.cudnn.benchmark = False
 
 
+def build_isic2024_train_transforms(img_size: int = UNET_IMG_SIZE) -> A.Compose:
+    """
+    Bezpieczny potok augmentacji treningowych Albumentations:
+    skalowanie po najdłuższym boku (`LongestMaxSize`) + padding do wielokrotności 16
+    + bezpieczne transformacje geometryczne bez sztucznych artefaktów (włosy/odblaski).
+    """
+    padded_side = ((img_size + PAD_DIVISOR - 1) // PAD_DIVISOR) * PAD_DIVISOR
+    return A.Compose(
+        [
+            A.LongestMaxSize(max_size=img_size),
+            A.PadIfNeeded(
+                min_height=padded_side,
+                min_width=padded_side,
+                border_mode=cv2.BORDER_CONSTANT,
+                fill=0,
+            ),
+            A.HorizontalFlip(p=0.5),
+            A.VerticalFlip(p=0.5),
+            A.Rotate(limit=90, border_mode=cv2.BORDER_CONSTANT, fill=0, p=0.5),
+            A.Normalize(mean=tuple(NORM_MEAN), std=tuple(NORM_STD)),
+            ToTensorV2(),
+        ]
+    )
+
+
+def infer_classes_metadata(
+    df: pd.DataFrame,
+    class_weights_path: Optional[Path] = None,
+) -> Tuple[int, List[str]]:
+    """
+    Wyznacza dynamicznie `(num_classes, class_names)` z `class_weights.json`
+    lub kolumn ramki danych (bez sztywnego wiązania do 8 klas).
+    """
+    if class_weights_path is not None and class_weights_path.is_file():
+        _, ordered_names = load_class_weights_from_json(class_weights_path)
+        if ordered_names:
+            return len(ordered_names), ordered_names
+
+    for col in ("iddx_1", "iddx_2", "iddx_3", "diagnosis"):
+        if col in df.columns and "target" in df.columns:
+            pairs = df[[col, "target"]].dropna().drop_duplicates()
+            if len(pairs) > 0 and len(pairs) == df["target"].nunique():
+                ordered = sorted(pairs.itertuples(index=False), key=lambda r: int(r[1]))
+                num_classes = max(len(ordered), int(df["target"].max()) + 1)
+                names = [str(r[0]) for r in ordered]
+                while len(names) < num_classes:
+                    names.append(f"class_{len(names)}")
+                return num_classes, names
+
+    num_classes = int(df["target"].max()) + 1
+    return num_classes, [f"class_{i}" for i in range(num_classes)]
+
+
+def build_dataloaders_for_fold(
+    df: pd.DataFrame,
+    fold_idx: int,
+    images_dir: Path,
+    batch_size: int,
+    num_workers: int,
+    img_size: int,
+    device: torch.device,
+) -> Tuple[DataLoader, DataLoader, pd.DataFrame, pd.DataFrame]:
+    """
+    Tworzy loadery `(train_loader, val_loader, train_df, val_df)` obsługując oba schematy:
+    - nowy schemat ISIC 2024 (`splits_metadata.csv`: `isic_id`, `split`, `fold`)
+      z rygorystyczną fold-specyficzną imputacją zero-leakage (`get_fold_splits`),
+    - schemat legacy ISIC 2019 (`nazwa_pliku`, `typ_puli`, `nr_podzbioru`).
+    """
+    uses_new_splits = {"isic_id", "target", "split", "fold"}.issubset(df.columns)
+    uses_legacy_splits = {"nazwa_pliku", "target", "typ_puli", "nr_podzbioru"}.issubset(df.columns)
+
+    if uses_new_splits:
+        can_use_fold_imputation = {"lesion_id", "age_approx", "sex"}.issubset(df.columns)
+        if can_use_fold_imputation:
+            train_df, val_df, _, _ = get_fold_splits(df, fold_idx=fold_idx)
+        else:
+            train_df = df[(df["split"] == "train_val") & (df["fold"] != fold_idx)].reset_index(drop=True)
+            val_df = df[(df["split"] == "train_val") & (df["fold"] == fold_idx)].reset_index(drop=True)
+
+        train_tf = build_isic2024_train_transforms(img_size=img_size)
+        val_tf = get_pad_to_16_transforms(max_size=img_size, pad_to_square=True)
+
+        train_ds = ISICDataset(train_df, root_dir=images_dir, transform=train_tf)
+        val_ds = ISICDataset(val_df, root_dir=images_dir, transform=val_tf)
+
+        pin_memory = device.type == "cuda"
+        drop_last = len(train_ds) > batch_size
+
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=batch_size,
+            shuffle=True,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+            drop_last=drop_last,
+        )
+        val_loader = DataLoader(
+            val_ds,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+        )
+        return train_loader, val_loader, train_df, val_df
+
+    if uses_legacy_splits:
+        train_loader, val_loader, train_df = get_fold_data(
+            df=df,
+            fold_idx=fold_idx,
+            processed_dir=str(images_dir),
+            batch_size=batch_size,
+            num_workers=num_workers,
+        )
+        val_df = df[(df["typ_puli"] == "trening") & (df["nr_podzbioru"] == fold_idx)].reset_index(drop=True)
+        return train_loader, val_loader, train_df, val_df
+
+    raise ValueError(
+        "Ramka metadanych nie zawiera wymaganego schematu kolumn: "
+        "oczekiwano ISIC 2024 {'isic_id', 'target', 'split', 'fold'} "
+        "lub legacy {'nazwa_pliku', 'target', 'typ_puli', 'nr_podzbioru'}."
+    )
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Trening jednego foldu modelu DenseNet-121 dla klasyfikacji zmian skórnych."
+        description="Trening jednego foldu klasyfikatora bazowego DenseNet-121 (timm)."
     )
     parser.add_argument(
         "--fold",
         type=int,
         default=0,
-        help="Indeks foldu walidacji krzyżowej do wytrenowania (domyślnie: 0)."
+        help="Indeks foldu walidacji krzyżowej do wytrenowania (domyślnie: 0).",
     )
     parser.add_argument(
         "--metadata-path",
         type=str,
-        default="ISIC_metadata_processed.csv",
-        help="Ścieżka do przetworzonego pliku CSV z metadanymi i podziałem na foldy."
+        default="data/processed/splits_metadata.csv",
+        help="Ścieżka do przetworzonego pliku CSV z metadanymi i podziałem na foldy.",
+    )
+    parser.add_argument(
+        "--class-weights-path",
+        type=str,
+        default=None,
+        help="Ścieżka do pliku class_weights.json (domyślnie wykrywany obok metadata-path, jeśli istnieje).",
+    )
+    parser.add_argument(
+        "--weight-strategy",
+        type=str,
+        default="auto",
+        choices=["auto", "json", "json_sqrt", "sqrt", "balanced", "none"],
+        help="Strategia ważenia klas w CrossEntropyLoss (domyślnie: auto).",
+    )
+    parser.add_argument(
+        "--label-smoothing",
+        type=float,
+        default=0.1,
+        help="Współczynnik label smoothing dla CrossEntropyLoss (domyślnie: 0.1).",
     )
     parser.add_argument(
         "--images-dir",
         type=str,
-        default="images_processed",
-        help="Ścieżka do katalogu zawierającego przetworzone obrazy."
+        default="data/raw/ISIC_2024_Training_Input",
+        help="Ścieżka do katalogu zawierającego obrazy wejściowe.",
     )
     parser.add_argument(
         "--output-dir",
         type=str,
-        default="results",
-        help="Katalog do zapisu metryk, predykcji oraz wag modeli."
+        default="models",
+        help="Katalog do zapisu wag modelu (.pth), logów CSV, OOF .parquet i raportów JSON.",
+    )
+    parser.add_argument(
+        "--img-size",
+        type=int,
+        default=UNET_IMG_SIZE,
+        help=f"Docelowy rozmiar boku obrazu dla trybu ISIC 2024 (domyślnie: {UNET_IMG_SIZE}).",
     )
     parser.add_argument(
         "--batch-size",
         type=int,
         default=64,
-        help="Rozmiar partii danych (batch size)."
+        help="Rozmiar partii danych (batch size).",
     )
     parser.add_argument(
         "--num-workers",
         type=int,
         default=2,
-        help="Liczba procesów pomocniczych DataLoader (num_workers)."
+        help="Liczba procesów pomocniczych DataLoader (num_workers).",
     )
     parser.add_argument(
         "--warmup-epochs",
         type=int,
         default=10,
-        help="Liczba epok rozgrzewki dla głowicy klasyfikacyjnej (etap 1)."
+        help="Liczba epok rozgrzewki dla głowicy klasyfikacyjnej (etap 1).",
     )
     parser.add_argument(
         "--finetune-epochs",
         type=int,
         default=60,
-        help="Liczba epok dostrajania głębokiego (etap 2)."
+        help="Liczba epok dostrajania głębokiego (etap 2).",
     )
     parser.add_argument(
         "--warmup-lr",
         type=float,
         default=1e-3,
-        help="Współczynnik uczenia w etapie 1 (rozgrzewka)."
+        help="Współczynnik uczenia w etapie 1 (rozgrzewka).",
     )
     parser.add_argument(
         "--finetune-lr",
         type=float,
         default=3e-5,
-        help="Współczynnik uczenia w etapie 2 (dostrajanie)."
+        help="Współczynnik uczenia w etapie 2 (dostrajanie).",
     )
     parser.add_argument(
         "--warmup-patience",
         type=int,
         default=5,
-        help="Cierpliwość wczesnego zatrzymania w etapie 1."
+        help="Cierpliwość wczesnego zatrzymania w etapie 1.",
     )
     parser.add_argument(
         "--finetune-patience",
         type=int,
         default=12,
-        help="Cierpliwość wczesnego zatrzymania w etapie 2."
+        help="Cierpliwość wczesnego zatrzymania w etapie 2.",
     )
     parser.add_argument(
         "--weight-decay",
         type=float,
         default=1e-2,
-        help="Współczynnik kary L2 (weight decay) dla optymalizatora AdamW."
+        help="Współczynnik kary L2 (weight decay) dla optymalizatora AdamW.",
     )
     parser.add_argument(
         "--seed",
         type=int,
         default=42,
-        help="Wartość ziarna losowości (seed)."
+        help="Wartość ziarna losowości (seed).",
     )
     parser.add_argument(
         "--device",
         type=str,
         default=None,
-        help="Wymuszone urządzenie obliczeniowe ('cuda', 'cpu', 'mps'). Domyślnie automatyczne."
+        help="Wymuszone urządzenie obliczeniowe ('cuda', 'cpu', 'mps'). Domyślnie automatyczne.",
     )
     parser.add_argument(
         "--no-pretrained",
         action="store_true",
-        help="Wyłącza wczytywanie wstępnie wytrenowanych wag ImageNet (inicjalizacja losowa)."
+        help="Wyłącza wczytywanie wstępnie wytrenowanych wag ImageNet (inicjalizacja losowa).",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Tryb testowy: uruchamia po 1 epoce z małą liczbą kroków w celu weryfikacji przepływu."
+        help="Tryb testowy: uruchamia po 1 epoce z małą liczbą kroków w celu weryfikacji pipeline'u.",
+    )
+    parser.add_argument(
+        "--max-batches",
+        type=int,
+        default=None,
+        help="Opcjonalny limit batchy na epokę (przydatne do szybkich testów smoke-test).",
+    )
+    parser.add_argument(
+        "--skip-oof-parquet",
+        action="store_true",
+        help="Pomija eksport pliku OOF .parquet z 1024 cechami i prawdopodobieństwami po treningu.",
     )
     return parser.parse_args()
 
@@ -146,64 +332,76 @@ def main() -> None:
     args = parse_args()
     set_seed(args.seed)
 
-    # Wybór urządzenia obliczeniowego
-    if args.device:
-        device = torch.device(args.device)
-    elif torch.cuda.is_available():
-        device = torch.device("cuda")
-    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        device = torch.device("mps")
-    else:
-        device = torch.device("cpu")
-
+    device = torch.device(args.device) if args.device else get_device()
     print(f"Urządzenie obliczeniowe: {device}")
     print(f"Rozpoczynanie przygotowania treningu dla foldu: {args.fold}")
 
-    # Weryfikacja istnienia plików metadanych
     metadata_path = Path(args.metadata_path)
     if not metadata_path.exists():
         raise FileNotFoundError(
             f"Nie odnaleziono pliku metadanych pod ścieżką: {metadata_path.resolve()}\n"
-            f"Upewnij się, że plik istnieje lub wskaż właściwą ścieżkę parametrem --metadata-path."
+            "Uruchom najpierw `python src/data/prepare_splits.py` lub wskaż plik parametrem --metadata-path."
         )
-
-    df = pd.read_csv(metadata_path)
-    required_cols = {'nazwa_pliku', 'target', 'typ_puli', 'nr_podzbioru'}
-    missing = required_cols - set(df.columns)
-    if missing:
-        raise ValueError(f"Brak wymaganych kolumn w ramce danych: {missing}")
 
     images_dir = Path(args.images_dir)
     if not images_dir.exists():
         raise FileNotFoundError(
             f"Nie odnaleziono katalogu z obrazami: {images_dir.resolve()}\n"
-            f"Podaj poprawną ścieżkę parametrem --images-dir."
+            "Podaj poprawną ścieżkę parametrem --images-dir."
         )
 
-    os.makedirs(args.output_dir, exist_ok=True)
+    df = pd.read_csv(metadata_path, low_memory=False)
 
-    # Przygotowanie loaderów
-    train_loader, val_loader, train_df = get_fold_data(
+    # Automatyczne wykrycie class_weights.json obok pliku metadanych (jeśli nie podano jawnie)
+    if args.class_weights_path:
+        class_weights_path: Optional[Path] = Path(args.class_weights_path)
+    else:
+        sibling_weights = metadata_path.parent / "class_weights.json"
+        class_weights_path = sibling_weights if sibling_weights.is_file() else None
+
+    num_classes, class_names = infer_classes_metadata(df, class_weights_path=class_weights_path)
+    print(f"Wykryta liczba klas: {num_classes} -> {class_names}")
+
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    train_loader, val_loader, train_df, val_df = build_dataloaders_for_fold(
         df=df,
         fold_idx=args.fold,
-        processed_dir=str(images_dir),
+        images_dir=images_dir,
         batch_size=args.batch_size,
-        num_workers=args.num_workers
+        num_workers=args.num_workers,
+        img_size=args.img_size,
+        device=device,
+    )
+    print(
+        f"Dane załadowane: {len(train_loader.dataset)} próbek treningowych, "
+        f"{len(val_loader.dataset)} próbek walidacyjnych."
     )
 
-    print(f"Dane załadowane: {len(train_loader.dataset)} próbek treningowych, "
-          f"{len(val_loader.dataset)} próbek walidacyjnych.")
+    model = get_model(
+        num_classes=num_classes,
+        device=device,
+        pretrained=(not args.no_pretrained),
+    )
 
-    # Inicjalizacja modelu
-    weights = None if args.no_pretrained else "DEFAULT"
-    model = get_model(num_classes=NUM_CLASSES, device=device, weights=weights)
+    criterion = get_loss(
+        train_df=train_df,
+        device=device,
+        num_classes=num_classes,
+        class_weights_path=class_weights_path,
+        fold_idx=args.fold,
+        weight_strategy=args.weight_strategy,
+        label_smoothing=args.label_smoothing,
+    )
+    if class_weights_path and args.weight_strategy in {"auto", "json", "json_sqrt"}:
+        print(f"Wczytano wagi klas z pliku: {class_weights_path} (strategia: {args.weight_strategy})")
 
-    # Inicjalizacja funkcji straty z ważeniem klas
-    criterion = get_loss(train_df, device)
-
-    # Konfiguracja epok (z uwzględnieniem flagi dry-run)
     warmup_epochs = 1 if args.dry_run else args.warmup_epochs
     finetune_epochs = 1 if args.dry_run else args.finetune_epochs
+    max_batches = args.max_batches if args.max_batches is not None else (2 if args.dry_run else None)
+
+    csv_logger = CSVLogger(output_dir / f"metrics_history_fold_{args.fold}.csv")
 
     trainer = Trainer(
         model=model,
@@ -211,8 +409,9 @@ def main() -> None:
         val_loader=val_loader,
         criterion=criterion,
         device=device,
-        num_classes=NUM_CLASSES,
-        save_dir=args.output_dir,
+        num_classes=num_classes,
+        class_names=class_names,
+        save_dir=str(output_dir),
         model_name="DenseNet-121",
         fold_idx=args.fold,
         warmup_epochs=warmup_epochs,
@@ -222,14 +421,17 @@ def main() -> None:
         finetune_lr=args.finetune_lr,
         finetune_patience=args.finetune_patience,
         weight_decay=args.weight_decay,
-        use_amp=True
+        use_amp=True,
+        csv_logger=csv_logger,
+        canonical_checkpoint_name="densenet121.pth",
+        max_batches=max_batches,
     )
 
     history, fold_predictions = trainer.train()
 
-    # Zapis wyników i predykcji w formacie JSON zgodnym z notatnikami
-    results_path = os.path.join(args.output_dir, f"DenseNet-121_wyniki_treningu_fold_{args.fold}.json")
-    preds_path = os.path.join(args.output_dir, f"DenseNet-121_predykcje_fold_{args.fold}.json")
+    # Zapis wyników i predykcji JSON (kompatybilność wsteczna)
+    results_path = output_dir / f"DenseNet-121_wyniki_treningu_fold_{args.fold}.json"
+    preds_path = output_dir / f"DenseNet-121_predykcje_fold_{args.fold}.json"
 
     with open(results_path, "w", encoding="utf-8") as f:
         json.dump(history, f, indent=4, ensure_ascii=False)
@@ -239,7 +441,34 @@ def main() -> None:
         json.dump(fold_predictions, f, indent=4, ensure_ascii=False)
     print(f"Zapisano predykcje do: {preds_path}")
 
+    # Generowanie macierzy pomyłek dla najlepszego modelu foldu
+    cm_path = output_dir / f"confusion_matrix_fold_{args.fold}.png"
+    plot_confusion_matrix(
+        y_true=fold_predictions["y_true"],
+        y_pred=fold_predictions["y_pred"],
+        class_names=class_names,
+        save_path=cm_path,
+        title=f"DenseNet-121 — Macierz pomyłek (Fold {args.fold})",
+    )
+    print(f"Zapisano macierz pomyłek do: {cm_path}")
+
+    # Eksport pliku OOF .parquet z 1024 cechami, prawdopodobieństwami i image_id
+    if not args.skip_oof_parquet:
+        oof_path = output_dir / f"oof_densenet121_fold_{args.fold}.parquet"
+        extract_and_save_oof_parquet(
+            model=trainer.model,
+            dataloader=val_loader,
+            device=device,
+            image_ids=extract_image_ids(val_df),
+            class_names=class_names,
+            output_path=oof_path,
+            fold_idx=args.fold,
+            use_amp=(device.type == "cuda"),
+        )
+        print(f"Zapisano cechy 1024-d i prawdopodobieństwa OOF do: {oof_path}")
+
     print(f"\nTrening foldu {args.fold} zakończony sukcesem!")
+    print(f"Model zapisany jako: {output_dir / 'densenet121.pth'}")
     print(f"Najlepszy uzyskany wynik MCC: {history.get('najlepsze_mcc', 'N/A')}")
 
 

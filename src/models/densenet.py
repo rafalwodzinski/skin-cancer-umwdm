@@ -1,102 +1,165 @@
-import os
-from typing import Optional, Union
+from pathlib import Path
+from typing import Optional, Tuple, Union
+
+import timm
 import torch
 import torch.nn as nn
-from torchvision import models
+import torch.nn.functional as F
 
 NUM_CLASSES = 8
+EMBEDDING_DIM = 1024
+
+
+def _resolve_pretrained_flag(
+    weights: Optional[Union[str, bool]] = "DEFAULT",
+    pretrained: Optional[bool] = None,
+) -> bool:
+    """Konwertuje argumenty `weights` / `pretrained` na flagę bool dla `timm.create_model`."""
+    if pretrained is not None:
+        return bool(pretrained)
+    if weights is None or weights is False:
+        return False
+    if isinstance(weights, str) and weights.strip().lower() in {"", "none", "false"}:
+        return False
+    return True
 
 
 def get_model(
     num_classes: int = NUM_CLASSES,
     device: Optional[Union[torch.device, str]] = None,
-    weights: Optional[Union[str, models.DenseNet121_Weights]] = "DEFAULT",
+    weights: Optional[Union[str, bool]] = "DEFAULT",
     drop_rate: float = 0.2,
-    dropout_p: float = 0.5
+    dropout_p: float = 0.5,
+    pretrained: Optional[bool] = None,
+    model_name: str = "densenet121",
 ) -> nn.Module:
     """
-    Inicjalizuje architekturę DenseNet-121 i dostosowuje ją do zadania klasyfikacji zmian skórnych.
+    Inicjalizuje architekturę DenseNet-121 z biblioteki `timm` i dostosowuje ją
+    do wieloklasowej klasyfikacji zmian skórnych.
 
     Funkcja realizuje strategię uczenia transferowego:
-    1. Pobiera wagi wstępnie wytrenowane na zbiorze ImageNet (lub inicjalizuje losowo przy weights=None).
-    2. Wprowadza mechanizm regularyzacji wewnątrz bloków zagęszczonych (drop_rate).
-    3. Zastępuje oryginalny klasyfikator z dodatkowym Dropoutem,
-       dostosowany do specyficznej liczby klas zbioru ISIC.
+    1. Ładuje bazowy ekstraktor cech `timm.create_model('densenet121', num_classes=0)`
+       (z usuniętą domyślną głowicą klasyfikacyjną).
+    2. Wprowadza regularyzację wewnątrz bloków zagęszczonych (`drop_rate`).
+    3. Podpina nową głowicę klasyfikacyjną `Dropout(dropout_p) + Linear(1024, num_classes)`.
 
     Args:
-        num_classes (int): Liczba klas wyjściowych (domyślnie 8).
-        device (torch.device lub str, optional): Urządzenie obliczeniowe, na które zostanie przeniesiony model.
-        weights (str lub DenseNet121_Weights, optional): Wagi wstępne ('DEFAULT', None lub instancja wag).
-        drop_rate (float): Wskaźnik wyłączania neuronów wewnątrz bloków splotowych (domyślnie 0.2).
-        dropout_p (float): Wskaźnik Dropoutu w nowej głowicy klasyfikacyjnej (domyślnie 0.5).
+        num_classes (int): Liczba klas wyjściowych.
+        device (torch.device lub str, optional): Urządzenie obliczeniowe (CPU/CUDA/MPS).
+        weights (str lub bool, optional): Wagi wstępne ImageNet (`'DEFAULT'` / True lub `None` / False).
+        drop_rate (float): Regularyzacja dropout w blokach splotowych (domyślnie 0.2).
+        dropout_p (float): Wskaźnik Dropoutu w głowicy klasyfikacyjnej (domyślnie 0.5).
+        pretrained (bool, optional): Jawna flaga ładowania wag ImageNet (nadpisuje `weights`).
+        model_name (str): Nazwa architektury w `timm` (domyślnie `'densenet121'`).
 
     Returns:
-        torch.nn.Module: Skompilowany model PyTorch z nową głowicą klasyfikacyjną.
+        torch.nn.Module: Model PyTorch gotowy do treningu lub inferencji.
     """
-    # pobieramy model z wytrenowanymi wagami (lub pusty jeśli weights=None)
-    # wprowadzamy wyłączanie neuronów w drop_rate
-    model = models.densenet121(weights=weights, drop_rate=drop_rate)
+    use_pretrained = _resolve_pretrained_flag(weights=weights, pretrained=pretrained)
 
-    # pobieramy liczbę cech wchodzących do ostatniej warstwy (dla DenseNet121 to 1024)
-    in_features = model.classifier.in_features
-
-    # podmieniamy warstwę klasyfikacyjną (dodajemy Dropout)
-    model.classifier = nn.Sequential(
-        nn.Dropout(dropout_p),
-        nn.Linear(in_features, num_classes)
+    # Ładujemy model z timm z usuniętą oryginalną głowicą (num_classes=0 -> 1024-d backbone)
+    model = timm.create_model(
+        model_name,
+        pretrained=use_pretrained,
+        num_classes=0,
+        drop_rate=drop_rate,
     )
 
-    # przenosimy model na docelowe urządzenie
+    in_features = int(getattr(model, "num_features", EMBEDDING_DIM))
+    model.classifier = nn.Sequential(
+        nn.Dropout(dropout_p),
+        nn.Linear(in_features, num_classes),
+    )
+
     if device is not None:
         model = model.to(device)
 
     return model
 
 
+def _load_state_dict_safe(
+    weights_path: Union[str, Path],
+    map_location: Union[torch.device, str],
+) -> dict:
+    """Bezpiecznie wczytuje checkpoint wag PyTorch (obsługuje raw state_dict i słownik z kluczem 'state_dict')."""
+    try:
+        checkpoint = torch.load(weights_path, map_location=map_location, weights_only=True)
+    except TypeError:
+        checkpoint = torch.load(weights_path, map_location=map_location)
+
+    if isinstance(checkpoint, dict) and "state_dict" in checkpoint:
+        return checkpoint["state_dict"]
+    if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
+        return checkpoint["model_state_dict"]
+    return checkpoint
+
+
 def get_densenet_extractor(
-    weights_path: Optional[str] = None,
+    weights_path: Optional[Union[str, Path]] = None,
     device: Optional[Union[torch.device, str]] = None,
     num_classes: int = NUM_CLASSES,
-    drop_rate: float = 0.2
+    drop_rate: float = 0.2,
+    model_name: str = "densenet121",
 ) -> nn.Module:
     """
-    Wczytuje model DenseNet-121 i konwertuje go na ekstraktor cech.
+    Wczytuje model DenseNet-121 z `timm` z usuniętą głowicą klasyfikacyjną (`num_classes=0`,
+    `classifier = nn.Identity()`) do ekstrakcji 1024-wymiarowych wektorów cech (embeddings).
 
-    Funkcja najpierw odtwarza architekturę użytą podczas treningu (aby poprawnie
-    wczytać wagi), a następnie zamienia warstwę klasyfikacyjną na funkcję tożsamościową,
-    dzięki czemu model zwraca wektory cech (embeddings) zamiast predykcji klas.
+    Jeśli podano `weights_path`, wczytuje wytrenowane wagi backbone'u (ignorując warstwę
+    klasyfikatora o dowolnej liczbie klas, dzięki czemu działa zarówno dla 3, 6, 7 jak i 8 klas).
 
     Args:
-        weights_path (str, optional): Ścieżka do pliku .pth z zapisanymi wagami modelu.
-        device (torch.device lub str, optional): Urządzenie (CPU/GPU/MPS), na które ma trafić model.
-        num_classes (int): Liczba klas użyta przy treningu modelu (domyślnie 8).
-        drop_rate (float): Wskaźnik dropoutu użyty w architekturze bazowej.
+        weights_path (str lub Path, optional): Ścieżka do pliku `.pth` z wagami wytrenowanego modelu.
+        device (torch.device lub str, optional): Urządzenie obliczeniowe (CPU/CUDA/MPS).
+        num_classes (int): Zachowane dla kompatybilności wstecznej.
+        drop_rate (float): Wskaźnik dropoutu w blokach bazowych.
+        model_name (str): Nazwa architektury w `timm` (domyślnie `'densenet121'`).
 
     Returns:
-        torch.nn.Module: Model w trybie ewaluacji, zwracający wektor cech o wymiarze 1024.
+        torch.nn.Module: Model w trybie `eval()` zwracający tensor cech o kształcie `(B, 1024)`.
     """
-    # inicjalizujemy pusty model
-    model = models.densenet121(weights=None, drop_rate=drop_rate)
-    in_features = model.classifier.in_features
-
-    # odtwarzamy warstwę klasyfikacyjną z notatnika z treningu
-    model.classifier = nn.Sequential(
-        nn.Dropout(0.5),
-        nn.Linear(in_features, num_classes)
+    _ = num_classes  # zachowane dla kompatybilności wstecznej sygnatury
+    model = timm.create_model(
+        model_name,
+        pretrained=False,
+        num_classes=0,
+        drop_rate=drop_rate,
     )
-
-    # wczytujemy wagi, jeśli podano ścieżkę
-    if weights_path is not None:
-        map_location = device if device is not None else "cpu"
-        state_dict = torch.load(weights_path, map_location=map_location)
-        model.load_state_dict(state_dict)
-
-    # modyfikujemy warstwę klasyfikacyjną, aby zwracała ostatni wynik warstw splotowych
     model.classifier = nn.Identity()
 
-    # przenosimy na docelowe urządzenie i przełączamy w tryb ewaluacji
+    if weights_path is not None:
+        map_location = device if device is not None else "cpu"
+        state_dict = _load_state_dict_safe(weights_path, map_location=map_location)
+        backbone_state = {
+            k: v for k, v in state_dict.items() if not k.startswith("classifier.")
+        }
+        model.load_state_dict(backbone_state, strict=False)
+
     if device is not None:
         model = model.to(device)
     model.eval()
 
     return model
+
+
+def extract_embeddings_and_logits(
+    model: nn.Module,
+    x: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Wykonuje pojedynczy forward pass zwracając jednocześnie:
+    - 1024-wymiarowe wektory cech (embeddings sprzed głowicy klasyfikacyjnej),
+    - surowe logity klasyfikacji o kształcie `(B, num_classes)`.
+
+    Obsługuje zarówno modele z `timm`, jak i klasyczne `torchvision.models.densenet121`.
+    """
+    if hasattr(model, "forward_features") and hasattr(model, "forward_head"):
+        feats = model.forward_features(x)
+        embeddings = model.forward_head(feats, pre_logits=True)
+        logits = model.classifier(embeddings)
+        return embeddings, logits
+
+    feats = F.relu(model.features(x), inplace=False)
+    embeddings = F.adaptive_avg_pool2d(feats, (1, 1)).flatten(1)
+    logits = model.classifier(embeddings)
+    return embeddings, logits
