@@ -229,6 +229,51 @@ def test_isic_dataset_multimodal_clinical_and_masks(tmp_path):
     assert not torch.isnan(d_masks).any()
 
 
+def test_get_fold_data_with_new_splits_schema_and_masks(tmp_path):
+    """
+    Sprawdza get_fold_data() dla nowego schematu z splits_metadata.csv (split/fold)
+    wraz z maskami – domyślnie powinno używać bezpiecznego paddingu do 16 (Albumentations).
+    """
+    img_dir = tmp_path / "images"
+    mask_dir = tmp_path / "masks"
+    img_dir.mkdir()
+    mask_dir.mkdir()
+
+    rng = np.random.default_rng(11)
+    rows = []
+    for i in range(6):
+        isic_id = f"ISIC_S_{i:04d}"
+        h, w = (140, 190) if i % 2 == 0 else (210, 150)
+        Image.fromarray(rng.integers(20, 220, size=(h, w, 3), dtype=np.uint8)).save(img_dir / f"{isic_id}.jpg")
+        Image.fromarray(np.full((h, w), 255, dtype=np.uint8)).save(mask_dir / f"{isic_id}.png")
+        rows.append({
+            "isic_id": isic_id,
+            "age_approx": 55.0,
+            "age_is_missing": 0,
+            "sex": "female",
+            "sex_is_missing": 0,
+            "target": i % 2,
+            "split": "test" if i == 5 else "train_val",
+            "fold": -1 if i == 5 else (i % 2),
+        })
+
+    df = pd.DataFrame(rows)
+    train_loader, val_loader, train_df = get_fold_data(
+        df=df,
+        fold_idx=0,
+        processed_dir=str(img_dir),
+        batch_size=2,
+        num_workers=0,
+        masks_dir=str(mask_dir),
+    )
+
+    assert "test" not in train_df["split"].values
+    imgs, masks, clin, lbls = next(iter(val_loader))
+    assert imgs.shape[2] % 16 == 0 and imgs.shape[3] % 16 == 0
+    assert masks.shape[2:] == imgs.shape[2:]
+    assert not torch.isnan(imgs).any() and not torch.isnan(masks).any() and not torch.isnan(clin).any()
+
+
 def test_cli_python_m_src_data_dataset_dod():
     """
     Weryfikacja DoD dla Issue #15:

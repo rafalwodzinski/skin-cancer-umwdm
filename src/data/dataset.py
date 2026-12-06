@@ -495,17 +495,19 @@ def get_fold_data(
     Obsługuje zarówno nowy schemat z `splits_metadata.csv` (kolumny `'split'` i `'fold'`),
     jak i klasyczny schemat (`'typ_puli'` i `'nr_podzbioru'`).
     """
-    if "split" in df.columns and "fold" in df.columns:
+    uses_new_splits = "split" in df.columns and "fold" in df.columns
+    if uses_new_splits:
         train_df = df[(df["split"] == "train_val") & (df["fold"] != fold_idx)].reset_index(drop=True)
         val_df = df[(df["split"] == "train_val") & (df["fold"] == fold_idx)].reset_index(drop=True)
     else:
         train_df = df[(df["typ_puli"] == "trening") & (df["nr_podzbioru"] != fold_idx)].reset_index(drop=True)
         val_df = df[(df["typ_puli"] == "trening") & (df["nr_podzbioru"] == fold_idx)].reset_index(drop=True)
 
+    use_pad16_defaults = uses_new_splits or (masks_dir is not None)
     if train_transforms is None:
-        train_transforms = get_train_transforms()
+        train_transforms = get_pad_to_16_transforms() if use_pad16_defaults else get_train_transforms()
     if val_transforms is None:
-        val_transforms = get_val_transforms()
+        val_transforms = get_pad_to_16_transforms() if use_pad16_defaults else get_val_transforms()
 
     train_ds = ISICDataset(train_df, processed_dir, transform=train_transforms, masks_dir=masks_dir)
     val_ds = ISICDataset(val_df, processed_dir, transform=val_transforms, masks_dir=masks_dir)
