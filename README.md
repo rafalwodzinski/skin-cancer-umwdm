@@ -247,16 +247,21 @@ Skrypt zapisuje `data/processed/splits_metadata.csv` oraz `data/processed/class_
 
 Punkt wejścia `train.py` trenuje model `timm` (`densenet121`) z ochroną VRAM (`torch.amp.autocast`), ważoną funkcją straty `CrossEntropyLoss(weight=...)` (z `class_weights.json`) oraz logowaniem co epokę przez `CSVLogger`. Po zakończeniu treningu zapisuje model **`models/densenet121.pth`**, log **`metrics_history_fold_{k}.csv`**, macierz pomyłek **`confusion_matrix_fold_{k}.png`** oraz plik Out-Of-Fold **`oof_densenet121_fold_{k}.parquet`** (1024 cechy + prawdopodobieństwa + `image_id`).
 
-#### 1. Standardowy trening foldu 0 (ISIC 2024):
+#### 1. Rekomendowany trening foldu 0 (ISIC 2024 — `BalancedEpochSampler` + 100% pełnej walidacji):
 ```bash
-# Przy pełnym zbiorze 401 tys. zdjęć zalecana jest strategia `json_sqrt` (łagodzenie ekstremalnych wag klas):
+# Świeża podpróbka Benign w każdej epoce (15:1 względem klas mniejszościowych) + 100% klas rzadkich
+# + automatyczne wagi 1/sqrt(N_eff) i label_smoothing=0.0 (bez zniekształcenia gradientów):
 python train.py \
     --fold 0 \
     --metadata-path data/processed/splits_metadata.csv \
     --images-dir data/raw/ISIC_2024_Training_Input \
     --output-dir models \
-    --weight-strategy json_sqrt \
-    --batch-size 64
+    --max-majority-ratio 15.0 \
+    --minority-repeat 2 \
+    --batch-size 64 \
+    --num-workers 4 \
+    --warmup-epochs 3 \
+    --finetune-epochs 12
 ```
 
 #### 2. Szybka weryfikacja przepływu (Dry-Run / Smoke Test):
@@ -293,7 +298,9 @@ python -m src.models.extract_features --mock --output-path models/oof_densenet12
 | `--metadata-path` | `str` | `data/processed/splits_metadata.csv` | Ścieżka do przetworzonego pliku CSV z metadanymi |
 | `--class-weights-path` | `str` | auto (`class_weights.json`) | Ścieżka do pliku `class_weights.json` (wykrywany automatycznie obok CSV) |
 | `--weight-strategy` | `str` | `auto` | Strategia wag klas (`auto`, `json`, `json_sqrt`, `sqrt`, `balanced`, `none`) |
-| `--label-smoothing` | `float` | `0.1` | Wygładzanie etykiet w `CrossEntropyLoss` |
+| `--label-smoothing` | `float` | `0.0` (ISIC 2024) / `0.1` (legacy) | Wygładzanie etykiet w `CrossEntropyLoss` |
+| `--max-majority-ratio` | `float` | `None` | Aktywuje `BalancedEpochSampler`: maks. stosunek klasy dominującej do mniejszościowych w epoce (np. `15.0`) |
+| `--minority-repeat` | `int` | `1` | Krotność powtórzenia klas mniejszościowych w epoce przy `--max-majority-ratio` |
 | `--images-dir` | `str` | `data/raw/ISIC_2024_Training_Input` | Ścieżka do katalogu z obrazami |
 | `--output-dir` | `str` | `models` | Katalog zapisu `densenet121.pth`, logów CSV, OOF `.parquet` i JSON |
 | `--img-size` | `int` | `256` | Rozmiar boku obrazu (dopełniany do wielokrotności 16) |
