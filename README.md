@@ -28,7 +28,7 @@ skin-cancer-umwdm/
 │   └── processed/            # Przetworzone zbiory danych i cechy (.gitkeep)
 │
 ├── models/                   # Lokalne wagi modeli i artefakty (.pth, .parquet) (.gitkeep)
-├── reports/                  # Raporty tekstowe i Markdown (np. clinical_eda_statistics.md, feature_fusion_vs_late_fusion.md)
+├── reports/                  # Raporty tekstowe, Markdown i historia Optuny (np. fusion_comparison.md, optuna_history.csv)
 │
 ├── src/                      # Kod źródłowy (pakiet modularny)
 │   ├── __init__.py
@@ -44,6 +44,7 @@ skin-cancer-umwdm/
 │   │   ├── densenet.py       # Architektura DenseNet-121 (timm), ekstraktor 1024 cech
 │   │   ├── extract_features.py # Eksport OOF .parquet (1024 cechy + prawdopodobieństwa + image_id)
 │   │   ├── feature_fusion.py # Eksperyment: Feature Fusion (Raw 1024 vs PCA-16) vs Late Fusion (SVC, RF)
+│   │   ├── late_fusion.py    # Late Fusion (Stacking OOF + metadane) + optymalizacja Optuna i eksport .joblib
 │   │   └── trainer.py        # Klasa Trainer (AMP, CrossEntropyLoss z wagami, CSVLogger)
 │   └── utils/
 │       ├── __init__.py
@@ -60,6 +61,7 @@ skin-cancer-umwdm/
 │   ├── test_dataset.py       # Testy kształtu tensorów, paddingu do 16 i masek
 │   ├── test_densenet.py      # Testy timm DenseNet-121 i ekstraktora 1024 cech
 │   ├── test_feature_fusion.py # Testy potoków Feature Fusion (Raw 1024 vs PCA-16) i Late Fusion
+│   ├── test_late_fusion.py   # Testy Late Fusion (Tylko obraz/klinika/Fuzja), Optuny i serializacji .joblib
 │   ├── test_metrics.py       # Weryfikacja metryk medycznych i CSVLoggera
 │   ├── test_prepare_splits.py # Testy zero-leakage StratifiedGroupKFold i wag klas
 │   └── test_trainer.py       # Testy CrossEntropyLoss z JSON, Trainera, CLI i eksportu OOF .parquet
@@ -304,6 +306,20 @@ python -m src.models.feature_fusion \
 ```
 
 Wyniki zapisywane są w tabeli Markdown w `reports/feature_fusion_vs_late_fusion.md`.
+
+### Krok 5: Late Fusion (Stacking) + optymalizacja hiperparametrów Optuna (`late_fusion.py`)
+
+Łączy prawdopodobieństwa OOF z CNN (`prob_*`) z zakodowanymi cechami klinicznymi, porównuje `LogisticRegression`, `SVC` i `RandomForestClassifier` w trzech wariantach (**Tylko obraz**, **Tylko klinika**, **Fuzja**), a następnie optymalizuje najlepszy model za pomocą **Optuny** pod kątem `MCC` lub `f1_macro`:
+
+```bash
+python -m src.models.late_fusion \
+    --oof-path models/oof_densenet121_fold_0.parquet \
+    --metadata-path data/processed/splits_metadata.csv \
+    --metric mcc \
+    --n-trials 30
+```
+
+Skrypt generuje komplet artefaktów: `models/meta_classifier_best.joblib`, `reports/optuna_history.csv`, `reports/optuna_best_params.json` oraz tabelę `reports/fusion_comparison.md`.
 
 ### Dostępne parametry CLI (`train.py --help`):
 

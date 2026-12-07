@@ -100,6 +100,7 @@ kaggle.json
 *.csv
 !*config*.csv
 !configs/**/*.csv
+!reports/*.csv
 
 # Datasets, local outputs and images
 images/
