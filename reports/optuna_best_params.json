@@ -1,28 +1,28 @@
 {
   "optimized_model": "Random Forest",
   "target_metric": "mcc",
-  "best_trial_number": 11,
-  "best_score": 0.06961962584530614,
-  "n_trials": 30,
-  "optimization_time_s": 42.88620049999736,
+  "best_trial_number": 34,
+  "best_score": 0.08707474500183053,
+  "n_trials": 50,
+  "optimization_time_s": 201.60552204100532,
   "best_params": {
-    "n_estimators": 300,
-    "max_depth": 11,
-    "min_samples_leaf": 1,
-    "min_samples_split": 16,
-    "max_features": "sqrt",
+    "n_estimators": 350,
+    "max_depth": 17,
+    "min_samples_leaf": 7,
+    "min_samples_split": 12,
+    "max_features": 0.5,
     "class_weight": "balanced_subsample",
-    "max_majority_ratio": 9.944986700567837
+    "max_majority_ratio": 17.535608583001384
   },
   "best_cv_metrics": {
-    "accuracy": 0.9046557663232383,
-    "sensitivity_macro": 0.33358835052220226,
-    "specificity_macro": 0.9331542095870718,
-    "sensitivity_MEL": 0.24,
-    "f1_macro": 0.14648911949708893,
-    "mcc": 0.06961962584530614,
-    "roc_auc_ovr": 0.8772687586647674,
-    "pr_auc_macro": 0.1518200481055329
+    "accuracy": 0.9411663850666799,
+    "sensitivity_macro": 0.3514833082572241,
+    "specificity_macro": 0.9316717570379095,
+    "sensitivity_MEL": 0.2222222222222222,
+    "f1_macro": 0.1574059667519771,
+    "mcc": 0.08707474500183053,
+    "roc_auc_ovr": 0.8999649787231397,
+    "pr_auc_macro": 0.150883417379668
   },
-  "fit_samples_final_model": 1729
+  "fit_samples_final_model": 14680
 }
