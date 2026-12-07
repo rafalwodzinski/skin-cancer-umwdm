@@ -28,7 +28,7 @@ skin-cancer-umwdm/
 │   └── processed/            # Przetworzone zbiory danych i cechy (.gitkeep)
 │
 ├── models/                   # Lokalne wagi modeli i artefakty (.pth, .parquet) (.gitkeep)
-├── reports/                  # Raporty tekstowe i Markdown (np. clinical_eda_statistics.md)
+├── reports/                  # Raporty tekstowe i Markdown (np. clinical_eda_statistics.md, feature_fusion_vs_late_fusion.md)
 │
 ├── src/                      # Kod źródłowy (pakiet modularny)
 │   ├── __init__.py
@@ -43,6 +43,7 @@ skin-cancer-umwdm/
 │   │   ├── __init__.py
 │   │   ├── densenet.py       # Architektura DenseNet-121 (timm), ekstraktor 1024 cech
 │   │   ├── extract_features.py # Eksport OOF .parquet (1024 cechy + prawdopodobieństwa + image_id)
+│   │   ├── feature_fusion.py # Eksperyment: Feature Fusion (Raw 1024 vs PCA-16) vs Late Fusion (SVC, RF)
 │   │   └── trainer.py        # Klasa Trainer (AMP, CrossEntropyLoss z wagami, CSVLogger)
 │   └── utils/
 │       ├── __init__.py
@@ -58,6 +59,7 @@ skin-cancer-umwdm/
 │   ├── test_data_infrastructure.py # Testy infrastruktury danych, Kaggle API i akceleratorów
 │   ├── test_dataset.py       # Testy kształtu tensorów, paddingu do 16 i masek
 │   ├── test_densenet.py      # Testy timm DenseNet-121 i ekstraktora 1024 cech
+│   ├── test_feature_fusion.py # Testy potoków Feature Fusion (Raw 1024 vs PCA-16) i Late Fusion
 │   ├── test_metrics.py       # Weryfikacja metryk medycznych i CSVLoggera
 │   ├── test_prepare_splits.py # Testy zero-leakage StratifiedGroupKFold i wag klas
 │   └── test_trainer.py       # Testy CrossEntropyLoss z JSON, Trainera, CLI i eksportu OOF .parquet
@@ -289,6 +291,19 @@ python -m src.models.extract_features \
 # Wygenerowanie pliku mock .parquet (odblokowuje pracę nad Late Fusion i XAI przed treningiem GPU):
 python -m src.models.extract_features --mock --output-path models/oof_densenet121_mock.parquet
 ```
+
+### Krok 4: Porównanie Feature Fusion (Raw 1024 vs `PCA(16)`) i Late Fusion (`feature_fusion.py`)
+
+Skrypt porównuje bezpośrednią konkatenację surowych 1024 cech CNN z metadanymi klinicznymi (ilustracja klątwy wymiarowości), redukcję `PCA(n_components=16)` w `ColumnTransformer` oraz Late Fusion na prawdopodobieństwach OOF dla klasyfikatorów **SVC** i **Random Forest** (walidacja `StratifiedGroupKFold` po `patient_id`):
+
+```bash
+python -m src.models.feature_fusion \
+    --oof-path models/oof_densenet121_fold_0.parquet \
+    --metadata-path data/processed/splits_metadata.csv \
+    --output-report reports/feature_fusion_vs_late_fusion.md
+```
+
+Wyniki zapisywane są w tabeli Markdown w `reports/feature_fusion_vs_late_fusion.md`.
 
 ### Dostępne parametry CLI (`train.py --help`):
 
