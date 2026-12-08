@@ -42,6 +42,7 @@ skin-cancer-umwdm/
 │   ├── models/
 │   │   ├── __init__.py
 │   │   ├── densenet.py       # Architektura DenseNet-121 (timm), ekstraktor 1024 cech
+│   │   ├── unet_segmentation.py # Trening U-Net, maski dla ISIC i CV przed/po maskowaniu
 │   │   ├── extract_features.py # Eksport OOF .parquet (1024 cechy + prawdopodobieństwa + image_id)
 │   │   ├── feature_fusion.py # Eksperyment: Feature Fusion (Raw 1024 vs PCA-16) vs Late Fusion (SVC, RF)
 │   │   ├── late_fusion.py    # Late Fusion (Stacking OOF + metadane) + optymalizacja Optuna i eksport .joblib
@@ -64,6 +65,7 @@ skin-cancer-umwdm/
 │   ├── test_late_fusion.py   # Testy Late Fusion (Tylko obraz/klinika/Fuzja), Optuny i serializacji .joblib
 │   ├── test_metrics.py       # Weryfikacja metryk medycznych i CSVLoggera
 │   ├── test_prepare_splits.py # Testy zero-leakage StratifiedGroupKFold i wag klas
+│   ├── test_unet_segmentation.py # Maski U-Net, dylatacja, wizualizacja i porównanie CV
 │   └── test_trainer.py       # Testy CrossEntropyLoss z JSON, Trainera, CLI i eksportu OOF .parquet
 │
 ├── figures/                  # Wykresy i wizualizacje wygenerowane podczas badań
@@ -279,6 +281,38 @@ python train.py \
     --batch-size 4
 ```
 
+### Segmentacja U-Net i porównanie klasyfikacji przed/po maskowaniu (Issue #13)
+
+Skrypt wykorzystuje istniejący preprocessing Gauss + CLAHE z Issue #16, uczy U-Net
+z encoderem ResNet-34 pretrenowanym na ImageNet (domyślnie 10 epok), generuje
+dylatowane maski dla wszystkich obrazów z `splits_metadata.csv` — również dla
+`split=test` — i uruchamia ten sam DenseNet-121 baseline osobno na obrazach
+oryginalnych i wymaskowanych. Testowy split nie bierze udziału w treningu ani w
+porównaniu CV.
+
+Do treningu U-Net potrzebne są obrazy **oraz prawdziwe maski referencyjne** z
+datasetu segmentacyjnego, np. ISIC 2018 Task 1. Repozytorium nie pobiera tych
+plików automatycznie. Nazwy obrazów i masek muszą mieć wspólny identyfikator;
+obsługiwane są m.in. maski `ISIC_..._segmentation.png`.
+
+```bash
+python -m src.models.unet_segmentation \
+    --metadata-path data/processed/splits_metadata.csv \
+    --images-dir data/raw/ISIC_2024_Training_Input \
+    --segmentation-images-dir data/raw/ISIC_2018_Task1-2_Training_Input \
+    --segmentation-masks-dir data/raw/ISIC_2018_Task1_Training_GroundTruth \
+    --device cuda
+```
+
+Wyniki trafiają do `models/unet_segmentation/`, `unet_masks/`,
+`figures/unet_segmentation_examples.png` oraz `reports/unet_cv_comparison.csv`.
+CSV zawiera metryki każdego foldu i średnią/odchylenie standardowe dla baseline,
+wariantu maskowanego oraz różnicy (`masked - baseline`). Dla istniejącego,
+kompletnego checkpointu można pominąć trening U-Net przez
+`--skip-unet-training --unet-checkpoint models/unet_segmentation/unet_segmentation.pth`.
+Opcjonalny `--unet-checkpoint` bez `--skip-unet-training` inicjalizuje model przed
+dostrojeniem na podanym zbiorze.
+
 ### Krok 3: Samodzielna ekstrakcja cech OOF lub generacja mocka `.parquet` (`extract_features.py`)
 
 ```bash
@@ -346,6 +380,8 @@ Skrypt domyślnie używa pozostałych plików `oof_densenet121_fold_*.parquet` j
 | `--max-majority-ratio` | `float` | `None` | Aktywuje `BalancedEpochSampler`: maks. stosunek klasy dominującej do mniejszościowych w epoce (np. `15.0`) |
 | `--minority-repeat` | `int` | `1` | Krotność powtórzenia klas mniejszościowych w epoce przy `--max-majority-ratio` |
 | `--images-dir` | `str` | `data/raw/ISIC_2024_Training_Input` | Ścieżka do katalogu z obrazami |
+| `--masks-dir` | `str` | `None` | Katalog masek wymagany do wariantu klasyfikacji po segmentacji |
+| `--apply-mask` | `flag` | `False` | Zeruje piksele poza maską; używany z `--masks-dir` |
 | `--output-dir` | `str` | `models` | Katalog zapisu `densenet121.pth`, logów CSV, OOF `.parquet` i JSON |
 | `--img-size` | `int` | `256` | Rozmiar boku obrazu (dopełniany do wielokrotności 16) |
 | `--batch-size` | `int` | `64` | Wielkość partii danych |

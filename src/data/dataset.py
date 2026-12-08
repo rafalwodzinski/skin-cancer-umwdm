@@ -226,6 +226,7 @@ class ISICDataset(Dataset):
         return_metadata: Optional[bool] = None,
         normalize_illumination: Optional[bool] = None,
         target_brightness: float = 128.0,
+        apply_mask: bool = False,
     ):
         """
         Inicjalizuje dataset.
@@ -238,6 +239,7 @@ class ISICDataset(Dataset):
                 Torchvision (`transforms.Compose`). Jeśli None w trybie multimodalnym,
                 stosowany jest domyślny `get_pad_to_16_transforms()`.
             masks_dir (str lub Path, optional): Opcjonalny katalog z maskami segmentacyjnymi.
+            apply_mask (bool): Jeśli True, zeruje piksele obrazu poza maską przed transformacją.
             clinical_cols (Sequence[str], optional): Lista kolumn metadanych klinicznych
                 zwracanych jako tensor float32.
             return_metadata (bool, optional): Czy zwracać tensor metadanych klinicznych.
@@ -249,6 +251,9 @@ class ISICDataset(Dataset):
         self.df = dataframe.reset_index(drop=True)
         self.root_dir = Path(root_dir)
         self.masks_dir = Path(masks_dir) if masks_dir is not None else None
+        self.apply_mask = bool(apply_mask)
+        if self.apply_mask and self.masks_dir is None:
+            raise ValueError("`apply_mask=True` wymaga podania `masks_dir`.")
         self.target_brightness = float(target_brightness)
 
         has_default_clinical = any(c in self.df.columns for c in DEFAULT_CLINICAL_COLS)
@@ -358,6 +363,13 @@ class ISICDataset(Dataset):
             mask_path = self._resolve_mask_path(img_path)
             mask_arr = np.array(Image.open(mask_path).convert("L"))
             mask_np = (mask_arr > 127).astype(np.uint8)
+            if mask_np.shape != img_np.shape[:2]:
+                raise ValueError(
+                    f"Wymiary maski {mask_np.shape} nie pasują do obrazu "
+                    f"{img_path.name} o wymiarach {img_np.shape[:2]}."
+                )
+            if self.apply_mask:
+                img_np = img_np * mask_np[:, :, np.newaxis]
 
         if self.transform is not None:
             if self._is_albumentations:
@@ -488,6 +500,7 @@ def get_fold_data(
     train_transforms=None,
     val_transforms=None,
     masks_dir: Optional[str] = None,
+    apply_mask: bool = False,
 ) -> Tuple[DataLoader, DataLoader, pd.DataFrame]:
     """
     Inicjalizuje generatory danych (DataLoaders) dla określonego foldu walidacji krzyżowej.
@@ -509,8 +522,20 @@ def get_fold_data(
     if val_transforms is None:
         val_transforms = get_pad_to_16_transforms() if use_pad16_defaults else get_val_transforms()
 
-    train_ds = ISICDataset(train_df, processed_dir, transform=train_transforms, masks_dir=masks_dir)
-    val_ds = ISICDataset(val_df, processed_dir, transform=val_transforms, masks_dir=masks_dir)
+    train_ds = ISICDataset(
+        train_df,
+        processed_dir,
+        transform=train_transforms,
+        masks_dir=masks_dir,
+        apply_mask=apply_mask,
+    )
+    val_ds = ISICDataset(
+        val_df,
+        processed_dir,
+        transform=val_transforms,
+        masks_dir=masks_dir,
+        apply_mask=apply_mask,
+    )
 
     pin_memory = torch.cuda.is_available()
     drop_last = len(train_ds) > batch_size

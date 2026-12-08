@@ -83,6 +83,7 @@ kaggle.json
 # Anchored project folders
 /data/
 /models/
+/unet_masks/
 /logs/
 !.gitkeep
 
