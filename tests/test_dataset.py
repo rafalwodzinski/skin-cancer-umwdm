@@ -229,6 +229,45 @@ def test_isic_dataset_multimodal_clinical_and_masks(tmp_path):
     assert not torch.isnan(d_masks).any()
 
 
+def test_isic_dataset_apply_mask_blacks_pixels_outside_lesion(tmp_path):
+    images_dir = tmp_path / "images"
+    masks_dir = tmp_path / "masks"
+    images_dir.mkdir()
+    masks_dir.mkdir()
+    image = np.full((64, 64, 3), 255, dtype=np.uint8)
+    mask = np.zeros((64, 64), dtype=np.uint8)
+    mask[:, :32] = 255
+    Image.fromarray(image).save(images_dir / "ISIC_MASKED.jpg")
+    Image.fromarray(mask).save(masks_dir / "ISIC_MASKED.png")
+    dataframe = pd.DataFrame([{"isic_id": "ISIC_MASKED", "target": 0}])
+
+    dataset = ISICDataset(
+        dataframe=dataframe,
+        root_dir=images_dir,
+        transform=get_pad_to_16_transforms(
+            max_size=64,
+            normalize=False,
+            to_tensor=True,
+        ),
+        masks_dir=masks_dir,
+        apply_mask=True,
+        normalize_illumination=False,
+    )
+    masked_image, returned_mask, _, _ = dataset[0]
+
+    assert torch.all(masked_image[:, :, 32:] == 0)
+    assert torch.all(masked_image[:, :, :32] > 0)
+    assert returned_mask[:, :, :32].min() == 1
+    assert returned_mask[:, :, 32:].max() == 0
+
+    with pytest.raises(ValueError, match="wymaga podania"):
+        ISICDataset(
+            dataframe=dataframe,
+            root_dir=images_dir,
+            apply_mask=True,
+        )
+
+
 def test_get_fold_data_with_new_splits_schema_and_masks(tmp_path):
     """
     Sprawdza get_fold_data() dla nowego schematu z splits_metadata.csv (split/fold)
