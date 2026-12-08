@@ -28,3 +28,4 @@ dependencies:
     - optuna>=3.6.0
     - joblib
     - segmentation-models-pytorch>=0.3.4
+    - shap>=0.45.0
