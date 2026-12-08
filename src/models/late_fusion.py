@@ -837,7 +837,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=5.0,
         help=(
             "Bazowy maksymalny stosunek klasy dominującej do mniejszościowych w treningu foldu "
-            "(domyślnie: 5.0; <= 0 wyłącza podpróbkowanie). Walidacja zawsze na 100% foldu."
+            "(domyślnie: 5.0; <= 0 wyłącza podpróbkowanie). Walidacja zawsze na 100%% foldu."
         ),
     )
     parser.add_argument(

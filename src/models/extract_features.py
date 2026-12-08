@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """
-Skrypt i moduł ekstrakcji 1024-wymiarowych cech (embeddings) oraz wektorów
-prawdopodobieństw Out-Of-Fold (OOF) z wytrenowanego klasyfikatora DenseNet-121
-do pliku `.parquet`.
+Skrypt i moduł ekstrakcji embeddingów o wymiarze zależnym od architektury oraz
+wektorów prawdopodobieństw Out-Of-Fold (OOF) do pliku `.parquet`.
 
 Zapisany plik `.parquet` odblokowuje równoległą pracę nad Late Fusion (klasyfikatory
 tabelaryczne/hybrydowe na embeddingach + prawdopodobieństwach) oraz XAI.
@@ -37,7 +36,12 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.data.dataset import ISICDataset, UNET_IMG_SIZE, get_pad_to_16_transforms
-from src.models.densenet import EMBEDDING_DIM, extract_embeddings_and_logits, get_model
+from src.models.densenet import (
+    EMBEDDING_DIM,
+    extract_embeddings_and_logits,
+    get_embedding_dim,
+    get_model,
+)
 from src.models.trainer import _unpack_batch
 from src.utils.device_check import get_device
 
@@ -74,7 +78,7 @@ def build_oof_dataframe(
     - `y_true` (int),
     - `pred_class` (int),
     - `prob_<klasa>` (float32, sumujące się do 1.0),
-    - `feat_0` .. `feat_1023` (float32, 1024 cechy z backbone'u DenseNet-121).
+    - `feat_0` .. `feat_{D-1}` (float32, cechy z backbone'u wybranej architektury).
     """
     n_samples = len(image_ids)
     probs = np.asarray(y_prob, dtype=np.float32)
@@ -88,9 +92,9 @@ def build_oof_dataframe(
         raise ValueError(
             f"Liczba kolumn prawdopodobieństw ({probs.shape[1]}) != liczba klas ({len(class_names)})."
         )
-    if feats.ndim != 2 or feats.shape != (n_samples, EMBEDDING_DIM):
+    if feats.ndim != 2 or feats.shape[0] != n_samples or feats.shape[1] == 0:
         raise ValueError(
-            f"Oczekiwano macierzy cech o kształcie ({n_samples}, {EMBEDDING_DIM}), otrzymano {feats.shape}."
+            f"Oczekiwano niepustej macierzy cech o {n_samples} wierszach, otrzymano {feats.shape}."
         )
     if np.isnan(probs).any() or np.isnan(feats).any():
         raise ValueError("Wykryto wartości NaN w wektorach prawdopodobieństw lub cech!")
@@ -114,7 +118,7 @@ def build_oof_dataframe(
     prob_cols = [sanitize_class_column_name(name) for name in class_names]
     prob_df = pd.DataFrame(probs, columns=prob_cols)
 
-    feat_cols = [f"feat_{i}" for i in range(EMBEDDING_DIM)]
+    feat_cols = [f"feat_{i}" for i in range(feats.shape[1])]
     feat_df = pd.DataFrame(feats, columns=feat_cols)
 
     return pd.concat([meta_df, prob_df, feat_df], axis=1)
@@ -126,6 +130,38 @@ def save_oof_parquet(oof_df: pd.DataFrame, output_path: Union[str, Path]) -> Pat
     out_path.parent.mkdir(parents=True, exist_ok=True)
     oof_df.to_parquet(out_path, engine="pyarrow", index=False)
     return out_path
+
+
+def combine_oof_parquet_folds(
+    input_paths: Sequence[Union[str, Path]],
+    output_path: Union[str, Path],
+) -> Path:
+    """Łączy foldowe pliki OOF po sprawdzeniu zgodności schematu i unikalności próbek."""
+    paths = [Path(path) for path in input_paths]
+    if not paths:
+        raise ValueError("Należy podać co najmniej jeden plik OOF.")
+
+    frames = [pd.read_parquet(path) for path in paths]
+    required_columns = {"image_id", "fold", "y_true", "pred_class"}
+    expected_columns = list(frames[0].columns)
+    if not required_columns.issubset(expected_columns):
+        raise ValueError(f"Pliki OOF muszą zawierać kolumny {sorted(required_columns)}.")
+    if not any(column.startswith("prob_") for column in expected_columns):
+        raise ValueError("Pliki OOF muszą zawierać prawdopodobieństwa w kolumnach `prob_*`.")
+
+    for path, frame in zip(paths, frames):
+        if list(frame.columns) != expected_columns:
+            raise ValueError(f"Niezgodny schemat OOF w pliku: {path}")
+        if frame.empty:
+            raise ValueError(f"Plik OOF nie może być pusty: {path}")
+        if frame["image_id"].isna().any() or frame["image_id"].duplicated().any():
+            raise ValueError(f"Identyfikatory image_id muszą być niepuste i unikalne w: {path}")
+
+    combined = pd.concat(frames, ignore_index=True)
+    if combined["image_id"].duplicated().any():
+        duplicates = combined.loc[combined["image_id"].duplicated(), "image_id"].astype(str).tolist()
+        raise ValueError(f"Próbki występują w więcej niż jednym pliku OOF: {duplicates[:5]}")
+    return save_oof_parquet(combined, output_path)
 
 
 def extract_and_save_oof_parquet(
@@ -140,7 +176,7 @@ def extract_and_save_oof_parquet(
 ) -> Path:
     """
     Przepuszcza dane z `dataloader` przez wytrenowany model (w jednym przebiegu z ochroną VRAM
-    przez `autocast` na CUDA), wydobywa 1024 cechy oraz prawdopodobieństwa softmax i zapisuje `.parquet`.
+    przez `autocast` na CUDA), wydobywa embeddingi i prawdopodobieństwa softmax oraz zapisuje `.parquet`.
     """
     resolved_device = torch.device(device) if isinstance(device, str) else device
     amp_enabled = bool(use_amp and resolved_device.type == "cuda")
@@ -177,7 +213,7 @@ def extract_and_save_oof_parquet(
     emb_arr = (
         np.concatenate(all_embeddings, axis=0)
         if all_embeddings
-        else np.zeros((0, EMBEDDING_DIM), dtype=np.float32)
+        else np.zeros((0, get_embedding_dim(model)), dtype=np.float32)
     )
 
     oof_df = build_oof_dataframe(
