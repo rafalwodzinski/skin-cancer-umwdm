@@ -18,3 +18,4 @@ timm>=1.0.0
 pyarrow>=15.0.0
 optuna>=3.6.0
 joblib
+segmentation-models-pytorch>=0.3.4

@@ -133,6 +133,8 @@ def build_dataloaders_for_fold(
     max_majority_ratio: Optional[float] = None,
     minority_repeat: int = 1,
     seed: int = 42,
+    masks_dir: Optional[Path] = None,
+    apply_mask: bool = False,
 ) -> Tuple[DataLoader, DataLoader, pd.DataFrame, pd.DataFrame, Optional[BalancedEpochSampler]]:
     """
     Tworzy loadery `(train_loader, val_loader, train_df, val_df, train_sampler)` obsługując oba schematy:
@@ -155,8 +157,20 @@ def build_dataloaders_for_fold(
         train_tf = build_isic2024_train_transforms(img_size=img_size)
         val_tf = get_pad_to_16_transforms(max_size=img_size, pad_to_square=True)
 
-        train_ds = ISICDataset(train_df, root_dir=images_dir, transform=train_tf)
-        val_ds = ISICDataset(val_df, root_dir=images_dir, transform=val_tf)
+        train_ds = ISICDataset(
+            train_df,
+            root_dir=images_dir,
+            transform=train_tf,
+            masks_dir=masks_dir,
+            apply_mask=apply_mask,
+        )
+        val_ds = ISICDataset(
+            val_df,
+            root_dir=images_dir,
+            transform=val_tf,
+            masks_dir=masks_dir,
+            apply_mask=apply_mask,
+        )
 
         train_sampler: Optional[BalancedEpochSampler] = None
         if max_majority_ratio is not None and max_majority_ratio > 0:
@@ -265,6 +279,17 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default="data/raw/ISIC_2024_Training_Input",
         help="Ścieżka do katalogu zawierającego obrazy wejściowe.",
+    )
+    parser.add_argument(
+        "--masks-dir",
+        type=str,
+        default=None,
+        help="Opcjonalny katalog binarnych masek obrazu o nazwach zgodnych z isic_id.",
+    )
+    parser.add_argument(
+        "--apply-mask",
+        action="store_true",
+        help="Zeruje piksele poza maską przed augmentacją (wymaga --masks-dir).",
     )
     parser.add_argument(
         "--output-dir",
@@ -389,6 +414,12 @@ def main() -> None:
             f"Nie odnaleziono katalogu z obrazami: {images_dir.resolve()}\n"
             "Podaj poprawną ścieżkę parametrem --images-dir."
         )
+    masks_dir = Path(args.masks_dir) if args.masks_dir else None
+    if args.apply_mask:
+        if masks_dir is None:
+            raise ValueError("--apply-mask wymaga podania --masks-dir.")
+        if not masks_dir.is_dir():
+            raise FileNotFoundError(f"Nie odnaleziono katalogu masek: {masks_dir.resolve()}")
 
     df = pd.read_csv(metadata_path, low_memory=False)
 
@@ -416,6 +447,8 @@ def main() -> None:
         max_majority_ratio=args.max_majority_ratio,
         minority_repeat=args.minority_repeat,
         seed=args.seed,
+        masks_dir=masks_dir,
+        apply_mask=args.apply_mask,
     )
     if train_sampler is not None:
         print(
