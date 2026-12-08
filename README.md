@@ -321,6 +321,19 @@ python -m src.models.late_fusion \
 
 Skrypt generuje komplet artefaktów: `models/meta_classifier_best.joblib`, `reports/optuna_history.csv`, `reports/optuna_best_params.json` oraz tabelę `reports/fusion_comparison.md`.
 
+### Krok 6: Analiza SHAP meta-klasyfikatora (`shap_analysis.py`)
+
+Skrypt oblicza wieloklasowe wartości SHAP na **niezależnym zbiorze testowym** i zapisuje globalne wykresy MEL/BCC oraz dwa waterfall'y próbek, w których fuzja skorygowała błąd CNN:
+
+```bash
+python -m src.models.shap_analysis \
+    --model-path models/meta_classifier_best.joblib \
+    --test-path models/oof_densenet121_fold_0.parquet \
+    --metadata-path data/processed/splits_metadata.csv
+```
+
+Skrypt domyślnie używa pozostałych plików `oof_densenet121_fold_*.parquet` jako treningu i ponownie dopasowuje pipeline z hiperparametrami `reports/optuna_best_params.json`, pozostawiając wskazany fold poza treningiem. Do wykrycia wycieku pacjentów i poprawnego mapowania metadanych wymagany jest `data/processed/splits_metadata.csv` wygenerowany przez `prepare_splits.py`. Skrypt nie używa syntetycznych metadanych. Dla Random Forest stosowany jest `shap.TreeExplainer`; inne estymatory wymagają danych tła przez `--background-path` i używają `shap.Explainer`. Wyniki trafiają do `figures/xai/` i `reports/shap_interpretation.md`. Jeśli etykiety nie zawierają osobnej klasy BCC, jako proxy używana jest szersza klasa `Malignant epidermal proliferations`, jawnie oznaczona w wykresie i raporcie; nie jest to wyjaśnienie specyficzne dla BCC.
+
 ### Dostępne parametry CLI (`train.py --help`):
 
 | Parametr | Typ | Wartość domyślna | Opis |

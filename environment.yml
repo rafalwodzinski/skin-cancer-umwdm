@@ -27,3 +27,4 @@ dependencies:
     - pyarrow>=15.0.0
     - optuna>=3.6.0
     - joblib
+    - shap>=0.45.0
