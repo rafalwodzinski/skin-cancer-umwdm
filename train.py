@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
 """
-Główny skrypt CLI do uruchamiania treningu klasyfikatora bazowego DenseNet-121 (`timm`)
-na zbiorze obrazów dermatologicznych ISIC 2024 (oraz z kompatybilnością wsteczną dla ISIC 2019).
+CLI treningu modeli wizyjnych DenseNet-121 oraz EfficientNet-B4 (`timm`).
 
-Po treningu automatycznie:
-1. Zapisuje najlepsze wagi modelu (`densenet121.pth` oraz `DenseNet-121_fold{k}.pth`),
-2. Loguje metryki z każdej epoki przez `CSVLogger` (`metrics_history_fold_{k}.csv`),
-3. Generuje macierz pomyłek (`confusion_matrix_fold_{k}.png`),
-4. Eksportuje plik Out-Of-Fold `.parquet` z `image_id`, prawdopodobieństwami klas
-   oraz 1024 cechami (`feat_0..feat_1023`) odblokowując Late Fusion i XAI.
+Po treningu zapisuje checkpoint, logi CSV, macierz pomyłek, predykcje JSON i
+foldowy plik OOF Parquet z prawdopodobieństwami oraz embeddingami.
 """
 
 import os
@@ -211,7 +206,14 @@ def build_dataloaders_for_fold(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Trening jednego foldu klasyfikatora bazowego DenseNet-121 (timm)."
+        description="Trening jednego foldu klasyfikatora wizyjnego z biblioteki timm."
+    )
+    parser.add_argument(
+        "--architecture",
+        type=str,
+        default="densenet121",
+        choices=["densenet121", "efficientnet_b4"],
+        help="Architektura obrazu do treningu (domyślnie: densenet121).",
     )
     parser.add_argument(
         "--fold",
@@ -283,6 +285,12 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=64,
         help="Rozmiar partii danych (batch size).",
+    )
+    parser.add_argument(
+        "--gradient-accumulation-steps",
+        type=int,
+        default=1,
+        help="Liczba batchy akumulowanych przed krokiem optymalizatora (domyślnie: 1).",
     )
     parser.add_argument(
         "--num-workers",
@@ -363,7 +371,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--skip-oof-parquet",
         action="store_true",
-        help="Pomija eksport pliku OOF .parquet z 1024 cechami i prawdopodobieństwami po treningu.",
+        help="Pomija eksport pliku OOF .parquet z embeddingami i prawdopodobieństwami.",
     )
     return parser.parse_args()
 
@@ -375,6 +383,11 @@ def main() -> None:
     device = torch.device(args.device) if args.device else get_device()
     print(f"Urządzenie obliczeniowe: {device}")
     print(f"Rozpoczynanie przygotowania treningu dla foldu: {args.fold}")
+    architecture_configs = {
+        "densenet121": ("DenseNet-121", "densenet121", "densenet121.pth"),
+        "efficientnet_b4": ("EfficientNet-B4", "efficientnet_b4", "efficientnet_b4.pth"),
+    }
+    model_label, model_key, checkpoint_name = architecture_configs[args.architecture]
 
     metadata_path = Path(args.metadata_path)
     if not metadata_path.exists():
@@ -434,6 +447,7 @@ def main() -> None:
         num_classes=num_classes,
         device=device,
         pretrained=(not args.no_pretrained),
+        model_name=model_key,
     )
 
     uses_new_splits = {"isic_id", "target", "split", "fold"}.issubset(df.columns)
@@ -484,7 +498,7 @@ def main() -> None:
         num_classes=num_classes,
         class_names=class_names,
         save_dir=str(output_dir),
-        model_name="DenseNet-121",
+        model_name=model_label,
         fold_idx=args.fold,
         warmup_epochs=warmup_epochs,
         warmup_lr=args.warmup_lr,
@@ -495,15 +509,16 @@ def main() -> None:
         weight_decay=args.weight_decay,
         use_amp=True,
         csv_logger=csv_logger,
-        canonical_checkpoint_name="densenet121.pth",
+        canonical_checkpoint_name=checkpoint_name,
         max_batches=max_batches,
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
     )
 
     history, fold_predictions = trainer.train()
 
     # Zapis wyników i predykcji JSON (kompatybilność wsteczna)
-    results_path = output_dir / f"DenseNet-121_wyniki_treningu_fold_{args.fold}.json"
-    preds_path = output_dir / f"DenseNet-121_predykcje_fold_{args.fold}.json"
+    results_path = output_dir / f"{model_label}_wyniki_treningu_fold_{args.fold}.json"
+    preds_path = output_dir / f"{model_label}_predykcje_fold_{args.fold}.json"
 
     with open(results_path, "w", encoding="utf-8") as f:
         json.dump(history, f, indent=4, ensure_ascii=False)
@@ -520,13 +535,13 @@ def main() -> None:
         y_pred=fold_predictions["y_pred"],
         class_names=class_names,
         save_path=cm_path,
-        title=f"DenseNet-121 — Macierz pomyłek (Fold {args.fold})",
+        title=f"{model_label} — Macierz pomyłek (Fold {args.fold})",
     )
     print(f"Zapisano macierz pomyłek do: {cm_path}")
 
-    # Eksport pliku OOF .parquet z 1024 cechami, prawdopodobieństwami i image_id (bez drugiego przejścia po val_loader!)
+    # Eksport OOF z embeddingami, prawdopodobieństwami i image_id.
     if not args.skip_oof_parquet:
-        oof_path = output_dir / f"oof_densenet121_fold_{args.fold}.parquet"
+        oof_path = output_dir / f"oof_{model_key}_fold_{args.fold}.parquet"
         if trainer.last_oof_data is not None:
             y_true_oof, _, y_prob_oof, embeddings_oof = trainer.last_oof_data
             oof_df = build_oof_dataframe(
@@ -549,10 +564,10 @@ def main() -> None:
                 fold_idx=args.fold,
                 use_amp=(device.type == "cuda"),
             )
-        print(f"Zapisano cechy 1024-d i prawdopodobieństwa OOF do: {oof_path}")
+        print(f"Zapisano embeddingi i prawdopodobieństwa OOF do: {oof_path}")
 
     print(f"\nTrening foldu {args.fold} zakończony sukcesem!")
-    print(f"Model zapisany jako: {output_dir / 'densenet121.pth'}")
+    print(f"Model zapisany jako: {output_dir / checkpoint_name}")
     print(f"Najlepszy uzyskany wynik MCC: {history.get('najlepsze_mcc', 'N/A')}")
 
 

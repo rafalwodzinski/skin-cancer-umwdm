@@ -14,7 +14,7 @@ from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader, Sampler
 from tqdm import tqdm
 
-from src.models.densenet import extract_embeddings_and_logits
+from src.models.densenet import extract_embeddings_and_logits, get_embedding_dim
 from src.utils.logger import CSVLogger
 from src.utils.metrics import calculate_metrics, compute_medical_metrics
 
@@ -298,8 +298,7 @@ def _unpack_batch(batch: Any) -> Tuple[torch.Tensor, torch.Tensor]:
 class Trainer:
     """
     Hermetyzuje pętlę treningową, walidacyjną, logowanie do `CSVLogger`,
-    ochronę VRAM przez `autocast` oraz procedurę dwuetapowego uczenia transferowego
-    dla klasyfikatora bazowego DenseNet-121.
+    ochronę VRAM przez `autocast`, akumulację gradientów i dwuetapowe uczenie transferowe.
     """
 
     def __init__(
@@ -325,6 +324,7 @@ class Trainer:
         csv_logger: Optional[CSVLogger] = None,
         canonical_checkpoint_name: Optional[str] = "densenet121.pth",
         max_batches: Optional[int] = None,
+        gradient_accumulation_steps: int = 1,
     ):
         if device is None:
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -359,6 +359,9 @@ class Trainer:
         self.weight_decay = weight_decay
         self.use_amp = bool(use_amp and self.device.type == "cuda")
         self.max_batches = max_batches
+        if gradient_accumulation_steps < 1:
+            raise ValueError("gradient_accumulation_steps musi być liczbą dodatnią.")
+        self.gradient_accumulation_steps = int(gradient_accumulation_steps)
 
         if self.save_dir:
             os.makedirs(self.save_dir, exist_ok=True)
@@ -387,13 +390,12 @@ class Trainer:
     def setup_stage(self, stage: str) -> Tuple[optim.Optimizer, Optional[Any], int, int]:
         """
         Konfiguruje hiperparametry treningu oraz stan zamrożenia warstw dla danego etapu:
-        1. `'trening klasyfikatora'`: zamraża `model.features`, trenuje `model.classifier`.
-        2. `'dostrajanie modelu'`: odmraża `denseblock3`, `transition3`, `denseblock4`, `norm5`
-           i uruchamia `ReduceLROnPlateau` monitorujący MCC.
+        1. `'trening klasyfikatora'`: zamraża ekstraktor cech, trenuje głowicę.
+        2. `'dostrajanie modelu'`: odmraża końcowe bloki konwolucyjne i głowicę.
         """
         if stage == "trening klasyfikatora":
             print("\nKonfiguracja etapu 1: Trening klasyfikatora")
-            for param in self.model.features.parameters():
+            for param in self.model.parameters():
                 param.requires_grad = False
             for param in self.model.classifier.parameters():
                 param.requires_grad = True
@@ -408,10 +410,20 @@ class Trainer:
 
         elif stage == "dostrajanie modelu":
             print("\nKonfiguracja etapu 2: Dostrajanie modelu")
-            for block_name in ("denseblock4", "norm5", "transition3", "denseblock3"):
-                block = getattr(self.model.features, block_name, None)
-                if block is not None:
-                    for param in block.parameters():
+            features = getattr(self.model, "features", None)
+            if features is not None:
+                modules = [
+                    getattr(features, block_name, None)
+                    for block_name in ("denseblock4", "norm5", "transition3", "denseblock3")
+                ]
+            else:
+                blocks = getattr(self.model, "blocks", None)
+                modules = [blocks[-1]] if blocks is not None and len(blocks) else []
+                modules.extend(getattr(self.model, name, None) for name in ("conv_head", "bn2"))
+
+            for module in modules:
+                if module is not None:
+                    for param in module.parameters():
                         param.requires_grad = True
 
             optimizer = optim.AdamW(
@@ -437,32 +449,49 @@ class Trainer:
         self.model.train()
         running_loss = 0.0
         seen_samples = 0
+        total_batches = len(self.train_loader)
+        if self.max_batches is not None:
+            total_batches = min(total_batches, self.max_batches)
+        optimizer.zero_grad(set_to_none=True)
 
         pbar = tqdm(self.train_loader, desc="  Trening", leave=False)
 
         for batch_idx, batch in enumerate(pbar):
-            if self.max_batches is not None and batch_idx >= self.max_batches:
+            if batch_idx >= total_batches:
                 break
 
             inputs, labels = _unpack_batch(batch)
             inputs = inputs.to(self.device, non_blocking=(self.device.type == "cuda"))
             labels = labels.to(self.device, non_blocking=(self.device.type == "cuda"))
 
-            optimizer.zero_grad(set_to_none=True)
-
             if scaler is not None and self.use_amp:
                 with torch.amp.autocast(device_type="cuda"):
                     outputs = self.model(inputs)
                     loss = self.criterion(outputs, labels)
 
-                scaler.scale(loss).backward()
-                scaler.step(optimizer)
-                scaler.update()
+                scaler.scale(loss / self.gradient_accumulation_steps).backward()
             else:
                 outputs = self.model(inputs)
                 loss = self.criterion(outputs, labels)
-                loss.backward()
-                optimizer.step()
+                (loss / self.gradient_accumulation_steps).backward()
+
+            batches_in_window = (batch_idx % self.gradient_accumulation_steps) + 1
+            should_step = (
+                batches_in_window == self.gradient_accumulation_steps
+                or batch_idx + 1 == total_batches
+            )
+            if should_step:
+                if batches_in_window < self.gradient_accumulation_steps:
+                    correction = self.gradient_accumulation_steps / batches_in_window
+                    for parameter in self.model.parameters():
+                        if parameter.grad is not None:
+                            parameter.grad.mul_(correction)
+                if scaler is not None and self.use_amp:
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
 
             batch_size = inputs.size(0)
             running_loss += loss.item() * batch_size
@@ -554,7 +583,7 @@ class Trainer:
     ) -> Tuple[List[int], List[int], np.ndarray, np.ndarray]:
         """
         Generuje pełne predykcje Out-Of-Fold w jednym przebiegu:
-        `(y_true, y_pred, y_prob [N, C], embeddings [N, 1024])`.
+        `(y_true, y_pred, y_prob [N, C], embeddings [N, D])`.
         """
         if dataloader is None:
             dataloader = self.val_loader
@@ -592,7 +621,7 @@ class Trainer:
         emb_arr = (
             np.concatenate(all_embeddings, axis=0)
             if all_embeddings
-            else np.zeros((0, 1024), dtype=np.float32)
+            else np.zeros((0, get_embedding_dim(self.model)), dtype=np.float32)
         )
         return all_labels, all_preds, probs_arr, emb_arr
 

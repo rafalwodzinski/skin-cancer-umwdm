@@ -34,14 +34,13 @@ def get_model(
     model_name: str = "densenet121",
 ) -> nn.Module:
     """
-    Inicjalizuje architekturę DenseNet-121 z biblioteki `timm` i dostosowuje ją
+    Inicjalizuje wybraną architekturę z biblioteki `timm` i dostosowuje ją
     do wieloklasowej klasyfikacji zmian skórnych.
 
     Funkcja realizuje strategię uczenia transferowego:
-    1. Ładuje bazowy ekstraktor cech `timm.create_model('densenet121', num_classes=0)`
-       (z usuniętą domyślną głowicą klasyfikacyjną).
-    2. Wprowadza regularyzację wewnątrz bloków zagęszczonych (`drop_rate`).
-    3. Podpina nową głowicę klasyfikacyjną `Dropout(dropout_p) + Linear(1024, num_classes)`.
+    1. Ładuje wybrany model timm z usuniętą domyślną głowicą klasyfikacyjną.
+    2. Przekazuje `drop_rate` do fabryki modelu timm.
+    3. Podpina nową głowicę klasyfikacyjną dopasowaną do wymiaru ekstraktora.
 
     Args:
         num_classes (int): Liczba klas wyjściowych.
@@ -57,7 +56,7 @@ def get_model(
     """
     use_pretrained = _resolve_pretrained_flag(weights=weights, pretrained=pretrained)
 
-    # Ładujemy model z timm z usuniętą oryginalną głowicą (num_classes=0 -> 1024-d backbone)
+    # Usuwamy oryginalną głowicę; wymiar nowej odczytujemy z modelu timm.
     model = timm.create_model(
         model_name,
         pretrained=use_pretrained,
@@ -75,6 +74,20 @@ def get_model(
         model = model.to(device)
 
     return model
+
+
+def get_embedding_dim(model: nn.Module) -> int:
+    """Zwraca wymiar cech przed głowicą klasyfikacyjną."""
+    classifier = getattr(model, "classifier", None)
+    if classifier is not None:
+        for layer in reversed(list(classifier.modules())):
+            if isinstance(layer, nn.Linear):
+                return int(layer.in_features)
+
+    num_features = getattr(model, "num_features", None)
+    if num_features is not None:
+        return int(num_features)
+    return EMBEDDING_DIM
 
 
 def _load_state_dict_safe(
@@ -148,7 +161,7 @@ def extract_embeddings_and_logits(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Wykonuje pojedynczy forward pass zwracając jednocześnie:
-    - 1024-wymiarowe wektory cech (embeddings sprzed głowicy klasyfikacyjnej),
+    - wektory cech (embeddings sprzed głowicy klasyfikacyjnej),
     - surowe logity klasyfikacji o kształcie `(B, num_classes)`.
 
     Obsługuje zarówno modele z `timm`, jak i klasyczne `torchvision.models.densenet121`.

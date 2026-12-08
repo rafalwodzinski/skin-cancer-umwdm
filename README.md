@@ -7,7 +7,7 @@
 
 This repository contains the refactored, modular codebase and methodology for the Engineering Thesis: *"Skin cancer diagnosis using dermatological image analysis"* (Cracow University of Technology).
 
-The project combines deep transfer learning (**DenseNet-121**) with classical Machine Learning classifiers (**SVM**, **Random Forest**) on the **ISIC 2019** dataset, utilizing rigorous statistical validation (**Stratified Group K-Fold**, **Friedman & Nemenyi post-hoc tests**).
+The project compares deep transfer learning architectures (**DenseNet-121** baseline and **EfficientNet-B4** challenger) with classical Machine Learning classifiers (**SVM**, **Random Forest**) on dermatological datasets, utilizing rigorous statistical validation (**Stratified Group K-Fold**, **Friedman & Nemenyi post-hoc tests**).
 
 ---
 
@@ -41,7 +41,8 @@ skin-cancer-umwdm/
 │   │   └── visualize_augmentations.py # Podgląd transformacji Albumentations
 │   ├── models/
 │   │   ├── __init__.py
-│   │   ├── densenet.py       # Architektura DenseNet-121 (timm), ekstraktor 1024 cech
+│   │   ├── densenet.py       # Modele timm i ekstrakcja embeddingów
+│   │   ├── efficientnet_b4.py # CV EfficientNet-B4, OOF, Late Fusion i porównanie architektur
 │   │   ├── extract_features.py # Eksport OOF .parquet (1024 cechy + prawdopodobieństwa + image_id)
 │   │   ├── feature_fusion.py # Eksperyment: Feature Fusion (Raw 1024 vs PCA-16) vs Late Fusion (SVC, RF)
 │   │   ├── late_fusion.py    # Late Fusion (Stacking OOF + metadane) + optymalizacja Optuna i eksport .joblib
@@ -60,6 +61,7 @@ skin-cancer-umwdm/
 │   ├── test_data_infrastructure.py # Testy infrastruktury danych, Kaggle API i akceleratorów
 │   ├── test_dataset.py       # Testy kształtu tensorów, paddingu do 16 i masek
 │   ├── test_densenet.py      # Testy timm DenseNet-121 i ekstraktora 1024 cech
+│   ├── test_efficientnet_b4.py # Testy akumulacji gradientów, OOF i porównania architektur
 │   ├── test_feature_fusion.py # Testy potoków Feature Fusion (Raw 1024 vs PCA-16) i Late Fusion
 │   ├── test_late_fusion.py   # Testy Late Fusion (Tylko obraz/klinika/Fuzja), Optuny i serializacji .joblib
 │   ├── test_metrics.py       # Weryfikacja metryk medycznych i CSVLoggera
@@ -334,10 +336,40 @@ python -m src.models.shap_analysis \
 
 Skrypt domyślnie używa pozostałych plików `oof_densenet121_fold_*.parquet` jako treningu i ponownie dopasowuje pipeline z hiperparametrami `reports/optuna_best_params.json`, pozostawiając wskazany fold poza treningiem. Do wykrycia wycieku pacjentów i poprawnego mapowania metadanych wymagany jest `data/processed/splits_metadata.csv` wygenerowany przez `prepare_splits.py`. Skrypt nie używa syntetycznych metadanych. Dla Random Forest stosowany jest `shap.TreeExplainer`; inne estymatory wymagają danych tła przez `--background-path` i używają `shap.Explainer`. Wyniki trafiają do `figures/xai/` i `reports/shap_interpretation.md`. Jeśli etykiety nie zawierają osobnej klasy BCC, jako proxy używana jest szersza klasa `Malignant epidermal proliferations`, jawnie oznaczona w wykresie i raporcie; nie jest to wyjaśnienie specyficzne dla BCC.
 
+### Krok 7: Challenger EfficientNet-B4 (`efficientnet_b4.py`)
+
+Przed porównaniem wymagane są predykcje DenseNet-121 z tych samych pięciu foldów, zapisane w `models/DenseNet-121_predykcje_fold_{0..4}.json`. Jeśli baseline nie został jeszcze wytrenowany dla wszystkich foldów, uruchom go na mocnym komputerze (z właściwymi ścieżkami danych):
+
+```bash
+for fold in 0 1 2 3 4; do
+    python train.py \
+        --architecture densenet121 \
+        --fold "$fold" \
+        --metadata-path data/processed/splits_metadata.csv \
+        --images-dir data/raw/ISIC_2024_Training_Input \
+        --output-dir models
+done
+```
+
+Następnie uruchom kompletny eksperyment EfficientNet-B4. Domyślna mikropartia to 8, a osiem kroków akumulacji daje efektywny rozmiar batcha 64 bez konieczności trzymania go jednocześnie w VRAM:
+
+```bash
+python -m src.models.efficientnet_b4 \
+    --metadata-path data/processed/splits_metadata.csv \
+    --images-dir data/raw/ISIC_2024_Training_Input \
+    --densenet-output-dir models \
+    --output-dir models/efficientnet_b4 \
+    --batch-size 8 \
+    --gradient-accumulation-steps 8
+```
+
+Skrypt trenuje EfficientNet-B4 dla foldów 0–4, zapisuje checkpointy, logi CSV, predykcje JSON i embeddingi/prawdopodobieństwa OOF. Łączy OOF i uruchamia istniejący pipeline Late Fusion/Optuna na predykcjach EfficientNet. Wymaga pięciu predykcji DenseNet i wspólnych foldów, a nie uruchamia treningu podczas testów. Wyniki porównawcze zapisuje w `reports/architecture_comparison.csv` i `reports/architecture_comparison.md`; checkpointy i logi EfficientNet trafiają pod `models/efficientnet_b4/fold_{k}/`.
+
 ### Dostępne parametry CLI (`train.py --help`):
 
 | Parametr | Typ | Wartość domyślna | Opis |
 | :--- | :--- | :--- | :--- |
+| `--architecture` | `str` | `densenet121` | Architektura (`densenet121` lub `efficientnet_b4`) |
 | `--fold` | `int` | `0` | Indeks foldu walidacji krzyżowej (0..4) |
 | `--metadata-path` | `str` | `data/processed/splits_metadata.csv` | Ścieżka do przetworzonego pliku CSV z metadanymi |
 | `--class-weights-path` | `str` | auto (`class_weights.json`) | Ścieżka do pliku `class_weights.json` (wykrywany automatycznie obok CSV) |
@@ -349,6 +381,7 @@ Skrypt domyślnie używa pozostałych plików `oof_densenet121_fold_*.parquet` j
 | `--output-dir` | `str` | `models` | Katalog zapisu `densenet121.pth`, logów CSV, OOF `.parquet` i JSON |
 | `--img-size` | `int` | `256` | Rozmiar boku obrazu (dopełniany do wielokrotności 16) |
 | `--batch-size` | `int` | `64` | Wielkość partii danych |
+| `--gradient-accumulation-steps` | `int` | `1` | Liczba batchy akumulowanych przed krokiem optymalizatora |
 | `--num-workers` | `int` | `2` | Liczba procesów ładujących DataLoader |
 | `--warmup-epochs` | `int` | `10` | Liczba epok w etapie 1 (trening samej głowicy) |
 | `--finetune-epochs` | `int` | `60` | Liczba epok w etapie 2 (dostrajanie głębokie) |
