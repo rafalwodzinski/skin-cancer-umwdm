@@ -294,3 +294,32 @@ def test_upload_artifacts_uses_team_default_dataset_fallback(monkeypatch, tmp_pa
 
     meta_file = test_dir / "dataset-metadata.json"
     assert "rafalwodzinski/skin-cancer-models-artifacts" in meta_file.read_text(encoding="utf-8")
+
+
+def test_download_raw_data_presets_isic2018_and_pad_ufes(tmp_path):
+    from src.data.download_data import resolve_dataset_preset
+
+    ds_unet, dir_unet = resolve_dataset_preset("isic2018_task1")
+    assert ds_unet == "tschandl/isic2018-challenge-task1-data-segmentation"
+    assert dir_unet == "data/raw/isic2018_task1"
+
+    ds_pad, dir_pad = resolve_dataset_preset("pad_ufes_20")
+    assert ds_pad == "mahdavi1202/skin-cancer"
+    assert dir_pad == "data/raw/pad_ufes_20"
+
+    with pytest.raises(ValueError, match="Nieznany preset"):
+        resolve_dataset_preset("unknown_dataset")
+
+    mock_api = MagicMock()
+    pad_target = tmp_path / "pad_ufes_20"
+    with patch("src.data.download_data.init_kaggle_api", return_value=mock_api):
+        download_raw_data(preset="pad_ufes_20", download_dir=str(pad_target))
+
+    mock_api.dataset_download_cli.assert_called_once_with(
+        dataset="mahdavi1202/skin-cancer",
+        path=str(pad_target.resolve()),
+        unzip=True,
+        force=False,
+        quiet=False,
+    )
+
