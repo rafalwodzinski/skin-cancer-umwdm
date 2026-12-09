@@ -325,6 +325,7 @@ class Trainer:
         canonical_checkpoint_name: Optional[str] = "densenet121.pth",
         max_batches: Optional[int] = None,
         gradient_accumulation_steps: int = 1,
+        oof_loader: Optional[DataLoader] = None,
     ):
         if device is None:
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -336,6 +337,7 @@ class Trainer:
         self.model = model.to(self.device)
         self.train_loader = train_loader
         self.val_loader = val_loader
+        self.oof_loader = oof_loader if oof_loader is not None else val_loader
         self.criterion = criterion
         self.num_classes = int(num_classes)
         self.class_names: List[str] = (
@@ -734,7 +736,7 @@ class Trainer:
         print(f"\nGenerowanie predykcji Out-Of-Fold dla foldu {self.fold_idx}...")
         self.load_best_model()
         final_y_true, final_y_pred, final_y_prob, final_embeddings = self.get_oof_predictions(
-            self.val_loader
+            self.oof_loader
         )
         self.last_oof_data = (final_y_true, final_y_pred, final_y_prob, final_embeddings)
 

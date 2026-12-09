@@ -366,3 +366,68 @@ def test_balanced_epoch_sampler_and_effective_weights():
     assert np.allclose(criterion.weight.cpu().numpy(), expected_w, atol=1e-5)
     assert criterion.label_smoothing == 0.0
 
+
+def test_select_stratified_val_indices_and_full_oof_loader(tmp_path):
+    """
+    Weryfikuje, że szybka walidacja pośrednia (--val-max-majority) zachowuje 100% klas rzadkich,
+    a Trainer używa osobnego oof_loader do wygenerowania 100% predykcji OOF po treningu.
+    """
+    import train as train_module
+    from torch.utils.data import TensorDataset
+
+    # 1. Sprawdzenie domyślnych flag akceleracji i jakości w train.py
+    args = train_module.parse_args([])
+    assert args.img_size == 160
+    assert args.val_max_majority == 10000
+    assert args.normalize_illumination is False
+
+    # 2. Sprawdzenie _select_stratified_val_indices: 100% klas mniejszościowych + limit większości
+    targets = np.array([0] * 500 + [1] * 12 + [2] * 8)
+    selected = train_module._select_stratified_val_indices(targets, val_max_majority=50, seed=42)
+    assert selected is not None
+    assert len(selected) == 70
+    assert set(range(500, 520)).issubset(set(selected))
+    assert int(np.sum(targets[selected] == 0)) == 50
+
+    # 3. Trainer waliduje na mniejszym val_loader (4 próbki), ale eksportuje 100% OOF z oof_loader (10 próbek)
+    class TinyNet(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.features = torch.nn.Conv2d(3, 8, kernel_size=3, padding=1)
+            self.classifier = torch.nn.Linear(8, 2)
+
+        def forward(self, x):
+            f = torch.nn.functional.adaptive_avg_pool2d(self.features(x), (1, 1)).flatten(1)
+            return self.classifier(f)
+
+    X_tr = torch.randn(6, 3, 8, 8)
+    y_tr = torch.tensor([0, 1, 0, 1, 0, 1])
+    X_val = torch.randn(4, 3, 8, 8)
+    y_val = torch.tensor([0, 1, 0, 1])
+    X_oof = torch.randn(10, 3, 8, 8)
+    y_oof = torch.tensor([0, 1, 0, 1, 0, 1, 0, 1, 0, 1])
+
+    tr_loader = DataLoader(TensorDataset(X_tr, y_tr), batch_size=2)
+    val_loader = DataLoader(TensorDataset(X_val, y_val), batch_size=2)
+    oof_loader = DataLoader(TensorDataset(X_oof, y_oof), batch_size=2)
+
+    trainer = Trainer(
+        model=TinyNet(),
+        train_loader=tr_loader,
+        val_loader=val_loader,
+        oof_loader=oof_loader,
+        criterion=torch.nn.CrossEntropyLoss(),
+        device="cpu",
+        num_classes=2,
+        class_names=["Benign", "Malignant"],
+        save_dir=str(tmp_path),
+        model_name="TinyNet",
+        fold_idx=0,
+        warmup_epochs=1,
+        finetune_epochs=0,
+    )
+    _, preds_out = trainer.train()
+    assert len(preds_out["y_true"]) == 10
+    assert len(preds_out["y_prob"]) == 10
+
+

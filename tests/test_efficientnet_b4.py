@@ -167,6 +167,11 @@ def test_efficientnet_and_extract_features_cli_flags():
     eff_args = parse_effnet_args([])
     assert eff_args.max_majority_ratio == 15.0
     assert eff_args.minority_repeat == 2
+    assert eff_args.img_size == 160
+    assert eff_args.val_max_majority == 10000
+    assert eff_args.normalize_illumination is False
+    assert eff_args.batch_size is None
+    assert eff_args.gradient_accumulation_steps is None
     assert eff_args.warmup_epochs == 3
     assert eff_args.finetune_epochs == 12
     assert eff_args.warmup_patience == 2

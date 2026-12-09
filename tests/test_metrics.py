@@ -196,3 +196,61 @@ def test_csv_logger_json_export(tmp_path):
 
     assert json_path.exists()
     assert json_path.stat().st_size > 0
+
+
+def test_isic2024_pauc_malignant_and_biopsied_metrics():
+    """Weryfikuje oficjalną metrykę pAUC@80%TPR, binarne metryki złośliwości i podzbiór po biopsji."""
+    from src.utils.metrics import (
+        apply_majority_prior_scale,
+        compute_biopsied_subset_metrics,
+        compute_isic2024_pauc,
+        compute_malignant_binary_metrics,
+        tune_majority_prior_scale,
+    )
+
+    # Idealna separacja -> pAUC@80%TPR == 0.20
+    y_bin = np.array([0] * 80 + [1] * 20)
+    perfect_scores = np.array([0.05] * 80 + [0.95] * 20)
+    assert pytest.approx(compute_isic2024_pauc(y_bin, perfect_scores, min_tpr=0.80), abs=1e-5) == 0.20
+
+    # Odwrócona separacja -> pAUC@80%TPR == 0.0
+    worst_scores = 1.0 - perfect_scores
+    assert pytest.approx(compute_isic2024_pauc(y_bin, worst_scores, min_tpr=0.80), abs=1e-5) == 0.0
+
+    # Binarne metryki złośliwości i podzbiór po biopsji (bez Benign unspecified)
+    class_names = [
+        "Benign (unspecified)",
+        "Benign melanocytic proliferations",
+        "Malignant adnexal epithelial proliferations - Follicular",
+        "Malignant melanocytic proliferations (Melanoma)",
+    ]
+    y_true = np.array([0] * 40 + [1] * 6 + [2] * 6 + [3] * 6)
+    y_prob = np.full((len(y_true), 4), 0.05)
+    for i, lbl in enumerate(y_true):
+        y_prob[i, lbl] = 0.85
+
+    mal = compute_malignant_binary_metrics(y_true, y_prob, class_names)
+    assert mal["malignant_pauc_80_tpr"] == pytest.approx(0.20, abs=1e-4)
+    assert mal["malignant_roc_auc"] == pytest.approx(1.0, abs=1e-4)
+    assert mal["malignant_pr_auc"] == pytest.approx(1.0, abs=1e-4)
+    assert mal["malignant_best_mcc"] > 0.95
+
+    bio = compute_biopsied_subset_metrics(y_true, y_prob, class_names)
+    assert bio is not None
+    assert bio["n_samples"] == 18.0
+    assert bio["mcc"] == pytest.approx(1.0, abs=1e-4)
+    assert bio["sensitivity_MEL"] == pytest.approx(1.0, abs=1e-4)
+
+    # Brak klasy 'unspecified' -> None
+    assert compute_biopsied_subset_metrics(y_true[:12], y_prob[:12, :3], ["AK", "BCC", "MEL"]) is None
+
+    # Kalibracja progu klasy dominującej poprawia MCC dla przesuniętego prawdopodobieństwa
+    shifted = y_prob.copy()
+    shifted[:, 0] *= 0.05  # sztucznie zaniżone prawdopodobieństwo klasy dominującej
+    shifted = shifted / shifted.sum(axis=1, keepdims=True)
+    scale, maj_cls = tune_majority_prior_scale(y_true, shifted, metric="mcc")
+    assert maj_cls == 0
+    assert scale > 1.0
+    recalibrated = apply_majority_prior_scale(shifted, scale=scale, majority_class=maj_cls)
+    assert np.allclose(recalibrated.sum(axis=1), 1.0, atol=1e-6)
+
