@@ -34,7 +34,7 @@ from sklearn.base import BaseEstimator, clone
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.compose import ColumnTransformer
 from sklearn.decomposition import PCA
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 from sklearn.pipeline import Pipeline
@@ -61,7 +61,81 @@ DEFAULT_CATEGORICAL_CLINICAL_COLS: Tuple[str, ...] = (
     "anatom_site_general",
 )
 
+# Kolumny TBP wykluczone ze względów metodologicznych (zewnętrzny score modelu z suplementu
+# niedostępny podczas testu oraz kolumny nienumeryczne/lokalizacje tekstowe).
+EXCLUDED_TBP_COLS: Tuple[str, ...] = (
+    "tbp_lv_dnn_lesion_confidence",
+    "tbp_lv_location",
+    "tbp_lv_location_simple",
+    "tbp_tile_type",
+)
+
+# Kluczowe zmienne morfometryczne do cech względnych wewnątrz pacjenta („Ugly Duckling”)
+UGLY_DUCKLING_BASE_COLS: Tuple[str, ...] = (
+    "clin_size_long_diam_mm",
+    "tbp_lv_deltaLBnorm",
+    "tbp_lv_color_std_mean",
+    "tbp_lv_areaMM2",
+    "tbp_lv_L",
+    "tbp_lv_nevi_confidence",
+    "tbp_lv_norm_border",
+    "tbp_lv_norm_color",
+)
+
 DEFAULT_PCA_COMPONENTS: int = 16
+
+
+def detect_tbp_numeric_columns(df: pd.DataFrame) -> List[str]:
+    """
+    Wykrywa wszystkie przedbiopsyjne, numeryczne cechy morfometryczne 3D-TBP (`tbp_lv_*`),
+    wykluczając zmienne spoza zestawu testowego (`tbp_lv_dnn_lesion_confidence`) i kolumny tekstowe.
+    """
+    excluded = set(EXCLUDED_TBP_COLS)
+    return [
+        col
+        for col in df.columns
+        if col.startswith("tbp_lv_")
+        and col not in excluded
+        and pd.api.types.is_numeric_dtype(df[col])
+    ]
+
+
+def add_ugly_duckling_features(
+    df: pd.DataFrame,
+    prob_cols: Sequence[str],
+    group_col: str = "patient_id",
+) -> Tuple[pd.DataFrame, List[str]]:
+    """
+    Wyznacza bezwyciekowe cechy wewnątrzpacjenckie („Ugly Duckling” / brzydkie kaczątko):
+    z-score danej zmiany względem wszystkich zmian TEGO SAMEGO pacjenta (`group_col`)
+    dla kluczowej morfometrii oraz prawdopodobieństw CNN + liczbę zmian pacjenta.
+
+    Ponieważ `StratifiedGroupKFold` grupuje po `patient_id`, cechy te nigdy nie powodują
+    przecieku między foldami (wszystkie zdjęcia pacjenta trafiają w całości do jednego foldu).
+    """
+    if group_col not in df.columns or group_col == "image_id":
+        return df, []
+
+    out = df.copy()
+    new_cols: Dict[str, np.ndarray] = {}
+
+    lesion_counts = out.groupby(group_col)[group_col].transform("count").to_numpy(dtype=np.float64)
+    new_cols["patient_lesion_count"] = np.log1p(lesion_counts)
+
+    candidate_cols = [c for c in UGLY_DUCKLING_BASE_COLS if c in out.columns] + [
+        c for c in prob_cols if c in out.columns
+    ]
+    for col in candidate_cols:
+        series = pd.to_numeric(out[col], errors="coerce")
+        grp = series.groupby(out[group_col])
+        mean_vals = grp.transform("mean")
+        std_vals = grp.transform("std").fillna(1.0)
+        z_vals = (series - mean_vals) / (std_vals + 1e-6)
+        new_cols[f"{col}_pat_z"] = np.nan_to_num(z_vals.to_numpy(dtype=np.float64), nan=0.0)
+
+    added_df = pd.DataFrame(new_cols, index=out.index)
+    out = pd.concat([out, added_df], axis=1)
+    return out, list(new_cols.keys())
 
 
 @dataclass
@@ -188,6 +262,8 @@ def load_and_merge_oof_metadata(
     categorical_meta_cols: Sequence[str] = DEFAULT_CATEGORICAL_CLINICAL_COLS,
     allow_synthetic_metadata: bool = True,
     seed: int = 42,
+    include_tbp_features: bool = False,
+    add_ugly_duckling: bool = False,
 ) -> Tuple[pd.DataFrame, List[str], List[str], List[str], List[str], List[str], str, str]:
     """
     Wczytuje plik OOF `.parquet` (1024 cechy CNN + prawdopodobieństwa) i łączy go 1:1
@@ -241,9 +317,11 @@ def load_and_merge_oof_metadata(
         meta_df = meta_df.copy()
         meta_df[join_key] = meta_df[join_key].astype(str)
 
+        tbp_cols_in_meta = detect_tbp_numeric_columns(meta_df) if include_tbp_features else []
         wanted_cols = [join_key]
         for col in (
             list(numeric_meta_cols)
+            + tbp_cols_in_meta
             + list(categorical_meta_cols)
             + ["patient_id", "lesion_id"]
         ):
@@ -285,6 +363,10 @@ def load_and_merge_oof_metadata(
             )
 
     avail_num_cols = [c for c in numeric_meta_cols if c in merged_df.columns]
+    if include_tbp_features:
+        for tbp_col in detect_tbp_numeric_columns(merged_df):
+            if tbp_col not in avail_num_cols:
+                avail_num_cols.append(tbp_col)
     avail_cat_cols = [c for c in categorical_meta_cols if c in merged_df.columns]
 
     if not avail_num_cols and not avail_cat_cols:
@@ -296,6 +378,14 @@ def load_and_merge_oof_metadata(
         group_col = "lesion_id"
     else:
         group_col = "image_id"
+
+    if add_ugly_duckling:
+        merged_df, ugly_cols = add_ugly_duckling_features(
+            merged_df, prob_cols=prob_cols, group_col=group_col
+        )
+        for col in ugly_cols:
+            if col not in avail_num_cols:
+                avail_num_cols.append(col)
 
     merged_df = _sanitize_dataframe_dtypes(merged_df, avail_num_cols, avail_cat_cols)
     return (
@@ -591,18 +681,24 @@ def evaluate_fusion_pipeline_cv(
     t_start = time.perf_counter()
 
     for fold_idx, (train_idx, val_idx) in enumerate(splits):
+        pipe = clone(pipeline_template)
+        clf_step = pipe.named_steps.get("classifier")
+        # GBDT (HistGradientBoosting) uczy się natywnie i szybko na 100% danych bez podpróbkowania
+        effective_ratio = (
+            None
+            if isinstance(clf_step, HistGradientBoostingClassifier)
+            else max_majority_ratio
+        )
         sub_train_idx = subsample_majority_class(
             indices=train_idx,
             y=y,
-            max_majority_ratio=max_majority_ratio,
+            max_majority_ratio=effective_ratio,
             seed=seed + fold_idx,
         )
 
         X_train = df.iloc[sub_train_idx]
         y_train = y[sub_train_idx]
         X_val = df.iloc[val_idx]
-
-        pipe = clone(pipeline_template)
 
         # Bezpieczne ograniczenie liczby składowych PCA, gdy mikro-zbiór testowy ma mniej wierszy
         preprocessor = pipe.named_steps.get("preprocessor")
@@ -615,7 +711,6 @@ def evaluate_fusion_pipeline_cv(
                         pca_step.n_components = max(1, max_allowed)
 
         # Bezpieczne dostosowanie `cv` w CalibratedClassifierCV przy bardzo rzadkich klasach
-        clf_step = pipe.named_steps.get("classifier")
         if isinstance(clf_step, CalibratedClassifierCV) and isinstance(clf_step.cv, int):
             _, class_counts = np.unique(y_train, return_counts=True)
             min_count = int(class_counts.min()) if len(class_counts) > 0 else 2

@@ -457,6 +457,8 @@ def train_unet(
         load_unet_checkpoint(model, initial_checkpoint, device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=1e-4)
+    use_cuda_amp = device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda") if use_cuda_amp else None
     best_val_dice = -float("inf")
     checkpoint_out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -467,9 +469,16 @@ def train_unet(
             images = images.to(device, non_blocking=pin_memory)
             masks = masks.to(device, non_blocking=pin_memory)
             optimizer.zero_grad(set_to_none=True)
-            loss = segmentation_loss(model(images), masks)
-            loss.backward()
-            optimizer.step()
+            if scaler is not None:
+                with torch.amp.autocast(device_type="cuda"):
+                    loss = segmentation_loss(model(images), masks)
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss = segmentation_loss(model(images), masks)
+                loss.backward()
+                optimizer.step()
             train_losses.append(float(loss.detach().item()))
 
         model.eval()
@@ -479,7 +488,12 @@ def train_unet(
             for images, masks in val_loader:
                 images = images.to(device, non_blocking=pin_memory)
                 masks = masks.to(device, non_blocking=pin_memory)
-                logits = model(images)
+                if use_cuda_amp:
+                    with torch.amp.autocast(device_type="cuda"):
+                        logits = model(images)
+                else:
+                    logits = model(images)
+                logits = logits.float()
                 val_losses.append(float(segmentation_loss(logits, masks).item()))
                 val_dice.append(_mean_dice(logits, masks))
 
@@ -650,6 +664,7 @@ def generate_masks(
         pin_memory=device.type == "cuda",
     )
 
+    use_cuda_amp = device.type == "cuda"
     model.eval()
     with torch.no_grad():
         for batch in tqdm(loader, desc="  Generowanie masek U-Net", leave=False):
@@ -663,8 +678,13 @@ def generate_masks(
                 resized_widths,
                 batch_stems,
             ) = batch
-            images = images.to(device, non_blocking=device.type == "cuda")
-            probabilities = torch.sigmoid(model(images)).squeeze(1).cpu().numpy()
+            images = images.to(device, non_blocking=use_cuda_amp)
+            if use_cuda_amp:
+                with torch.amp.autocast(device_type="cuda"):
+                    logits = model(images)
+            else:
+                logits = model(images)
+            probabilities = torch.sigmoid(logits.float()).squeeze(1).cpu().numpy()
 
             for index, stem in enumerate(batch_stems):
                 original_height = int(original_heights[index])
@@ -884,6 +904,8 @@ def _classifier_command(
         str(fold),
         "--img-size",
         str(args.img_size),
+        "--val-max-majority",
+        str(args.val_max_majority),
         "--batch-size",
         str(args.classifier_batch_size),
         "--num-workers",
@@ -1134,6 +1156,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--finetune-lr", type=float, default=3e-5, help="Współczynnik uczenia dostrajania DenseNet.")
     parser.add_argument("--warmup-patience", type=int, default=2, help="Cierpliwość zatrzymania treningu głowicy.")
     parser.add_argument("--finetune-patience", type=int, default=4, help="Cierpliwość zatrzymania dostrajania.")
+    parser.add_argument(
+        "--val-max-majority",
+        type=int,
+        default=10000,
+        help="Limit próbek klasy dominującej w szybkiej walidacji międzyepokowej (<=0 wyłącza).",
+    )
     parser.add_argument(
         "--baseline-dir",
         type=Path,

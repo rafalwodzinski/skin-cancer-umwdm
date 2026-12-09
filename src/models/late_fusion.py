@@ -43,7 +43,7 @@ import pandas as pd
 from sklearn.base import BaseEstimator, clone
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
@@ -63,7 +63,13 @@ from src.models.feature_fusion import (
     load_and_merge_oof_metadata,
     subsample_majority_class,
 )
-from src.utils.metrics import compute_medical_metrics
+from src.utils.metrics import (
+    apply_majority_prior_scale,
+    compute_biopsied_subset_metrics,
+    compute_malignant_binary_metrics,
+    compute_medical_metrics,
+    tune_majority_prior_scale,
+)
 
 VALID_OPTUNA_METRICS: Tuple[str, ...] = ("mcc", "f1_macro")
 CANONICAL_MODEL_KEYS: Dict[str, str] = {
@@ -77,6 +83,10 @@ CANONICAL_MODEL_KEYS: Dict[str, str] = {
     "random_forest": "Random Forest",
     "random forest": "Random Forest",
     "rf": "Random Forest",
+    "gbdt": "HistGradientBoosting",
+    "histgradientboosting": "HistGradientBoosting",
+    "hist_gradient_boosting": "HistGradientBoosting",
+    "hist gradient boosting": "HistGradientBoosting",
 }
 
 
@@ -93,6 +103,8 @@ class ModalityEvaluationResult:
     is_tuned: bool = False
     n_samples_eval: int = 0
     n_folds: int = 0
+    malignant_metrics: Optional[Dict[str, float]] = None
+    biopsied_metrics: Optional[Dict[str, float]] = None
 
 
 def build_image_only_pipeline(
@@ -130,8 +142,11 @@ def build_clinical_only_pipeline(
     """
     Buduje potok „Tylko klinika” wykorzystujący wyłącznie przedbiopsyjne metadane pacjenta
     (numeryczne + kategoryczne zakodowane przez `OneHotEncoder` wewnątrz `ColumnTransformer`).
+    Ściśle wyklucza pochodne cech CNN (`prob_*`, np. `prob_*_pat_z`), aby zachować czysty
+    eksperyment ablacyjny bez przecieku sygnału wizyjnego.
     """
-    transformers = _build_clinical_transformers(num_meta_cols, cat_meta_cols)
+    pure_num_cols = [c for c in num_meta_cols if not str(c).startswith("prob_")]
+    transformers = _build_clinical_transformers(pure_num_cols, cat_meta_cols)
     if not transformers:
         raise ValueError("Brak kolumn metadanych klinicznych do budowy potoku 'Tylko klinika'.")
 
@@ -148,14 +163,17 @@ def get_late_fusion_classifiers(
     seed: int = 42,
     rf_estimators: int = 200,
     n_jobs: int = -1,
+    include_gbdt: bool = False,
 ) -> Dict[str, BaseEstimator]:
     """
-    Zwraca zestaw 3 klasyfikatorów wymaganych w eksperymencie Late Fusion:
+    Zwraca zestaw klasyfikatorów dla eksperymentu Late Fusion:
     - `LogisticRegression` (zbalansowane wagi klas),
     - `SVC` (jądro RBF, `class_weight="balanced"`, kalibracja Platta `CalibratedClassifierCV`),
-    - `RandomForestClassifier` (regularyzowany, `class_weight="balanced_subsample"`).
+    - `RandomForestClassifier` (regularyzowany, `class_weight="balanced_subsample"`),
+    - opcjonalnie (`include_gbdt=True`) silnie regularyzowany `HistGradientBoostingClassifier`
+      uczący się na 100% próbek (bez podpróbkowania klasy dominującej).
     """
-    return {
+    classifiers: Dict[str, BaseEstimator] = {
         "Logistic Regression": LogisticRegression(
             C=1.0,
             max_iter=1000,
@@ -182,6 +200,59 @@ def get_late_fusion_classifiers(
             random_state=seed,
         ),
     }
+    if include_gbdt:
+        classifiers["HistGradientBoosting"] = HistGradientBoostingClassifier(
+            max_iter=200,
+            max_depth=4,
+            min_samples_leaf=50,
+            l2_regularization=10.0,
+            learning_rate=0.05,
+            random_state=seed,
+        )
+    return classifiers
+
+
+def _zero_leakage_prior_calibrate_oof(
+    y: np.ndarray,
+    oof_probs: np.ndarray,
+    splits: Sequence[Tuple[np.ndarray, np.ndarray]],
+    metric: str = "mcc",
+) -> Tuple[np.ndarray, float, int]:
+    """
+    Stosuje bezwyciekową (out-of-fold) kalibrację mnożnika klasy dominującej:
+    dla każdego foldu walidacyjnego `va_idx` dobiera skalarny mnożnik wyłącznie na `tr_idx`
+    i aplikuje go na `va_idx`, kompensując silną nierównowagę klas bez użycia etykiet walidacyjnych.
+    """
+    cal_probs = np.zeros_like(oof_probs, dtype=np.float64)
+    fold_scales: List[float] = []
+    maj_cls_id = 0
+    for tr_idx, va_idx in splits:
+        scale_f, maj_cls_id = tune_majority_prior_scale(
+            y_true=y[tr_idx],
+            y_prob=oof_probs[tr_idx],
+            metric=metric,
+        )
+        fold_scales.append(scale_f)
+        cal_probs[va_idx] = apply_majority_prior_scale(
+            oof_probs[va_idx],
+            scale=scale_f,
+            majority_class=maj_cls_id,
+        )
+    median_scale = float(np.median(fold_scales)) if fold_scales else 1.0
+    return cal_probs, median_scale, int(maj_cls_id)
+
+
+def _needs_prior_calibration(classifier: BaseEstimator, y: np.ndarray) -> bool:
+    """Sprawdza, czy nie ważony GBDT na silnie niezbalansowanym zbiorze wymaga kalibracji progu a priori."""
+    if not isinstance(classifier, HistGradientBoostingClassifier):
+        return False
+    if getattr(classifier, "class_weight", None) is not None:
+        return False
+    _, counts = np.unique(y, return_counts=True)
+    if len(counts) < 2:
+        return False
+    imbalance_ratio = float(counts.max() / max(1, counts.sum() - counts.max()))
+    return imbalance_ratio > 5.0
 
 
 def evaluate_modalities_benchmark(
@@ -210,6 +281,8 @@ def evaluate_modalities_benchmark(
     # 1. Czysty punkt odniesienia: bezpośrednie prawdopodobieństwa OOF DenseNet-121
     cnn_probs = df[list(prob_cols)].to_numpy(dtype=np.float64)
     cnn_metrics = dict(compute_medical_metrics(y, cnn_probs, class_names=class_names))
+    cnn_mal = compute_malignant_binary_metrics(y, cnn_probs, class_names=class_names)
+    cnn_bio = compute_biopsied_subset_metrics(y, cnn_probs, class_names=class_names)
     results.append(
         ModalityEvaluationResult(
             modality_key="image_only",
@@ -221,13 +294,16 @@ def evaluate_modalities_benchmark(
             is_tuned=False,
             n_samples_eval=len(df),
             n_folds=len(splits),
+            malignant_metrics=cnn_mal,
+            biopsied_metrics=cnn_bio,
         )
     )
     if verbose:
         print(
             f"[Tylko obraz] DenseNet-121 Softmax (OOF) | "
             f"MCC: {cnn_metrics['mcc']:.4f} | F1: {cnn_metrics['f1_macro']:.4f} | "
-            f"ROC-AUC: {cnn_metrics['roc_auc_ovr']:.4f} | MEL: {cnn_metrics['sensitivity_MEL']:.4f}"
+            f"ROC-AUC: {cnn_metrics['roc_auc_ovr']:.4f} | pAUC@80: {cnn_mal['malignant_pauc_80_tpr']:.4f} | "
+            f"MEL: {cnn_metrics['sensitivity_MEL']:.4f}"
         )
 
     modality_specs = [
@@ -262,7 +338,7 @@ def evaluate_modalities_benchmark(
             if verbose:
                 print(f"[{mod_label}] Trenowanie: {clf_name}...")
             pipe = builder(clf)
-            eval_res, _ = evaluate_fusion_pipeline_cv(
+            eval_res, oof_probs = evaluate_fusion_pipeline_cv(
                 pipeline_template=pipe,
                 df=df,
                 y=y,
@@ -274,26 +350,41 @@ def evaluate_modalities_benchmark(
                 max_majority_ratio=max_majority_ratio,
                 seed=seed,
             )
+            # Dla nieważonego GBDT (świetnie skalibrowany ranking, ale 99.75% prior Benign)
+            # stosujemy bezwyciekową kalibrację progu klasy dominującej wewnątrz CV.
+            eval_metrics = eval_res.metrics
+            if _needs_prior_calibration(clf, y):
+                cal_probs, _, _ = _zero_leakage_prior_calibrate_oof(
+                    y=y, oof_probs=oof_probs, splits=splits, metric="mcc"
+                )
+                eval_metrics = dict(compute_medical_metrics(y, cal_probs, class_names=class_names))
+                # Ranking (ROC-AUC / PR-AUC) zachowujemy z nieprzeskalowanego wyjścia probabilistycznego
+                eval_metrics["roc_auc_ovr"] = eval_res.metrics["roc_auc_ovr"]
+                eval_metrics["pr_auc_macro"] = eval_res.metrics["pr_auc_macro"]
+            mal_metrics = compute_malignant_binary_metrics(y, oof_probs, class_names=class_names)
+            bio_metrics = compute_biopsied_subset_metrics(y, oof_probs, class_names=class_names)
             results.append(
                 ModalityEvaluationResult(
                     modality_key=mod_key,
                     modality_label=mod_label,
                     classifier_name=clf_name,
                     n_input_features=eval_res.n_input_features,
-                    metrics=eval_res.metrics,
+                    metrics=eval_metrics,
                     fit_predict_time_s=eval_res.fit_predict_time_s,
                     is_tuned=False,
                     n_samples_eval=eval_res.n_samples_eval,
                     n_folds=eval_res.n_folds,
+                    malignant_metrics=mal_metrics,
+                    biopsied_metrics=bio_metrics,
                 )
             )
             if verbose:
-                m = eval_res.metrics
+                m = eval_metrics
                 print(
                     f"  -> D={eval_res.n_input_features} | MCC: {m['mcc']:.4f} | "
                     f"F1: {m['f1_macro']:.4f} | ROC-AUC: {m['roc_auc_ovr']:.4f} | "
-                    f"PR-AUC: {m['pr_auc_macro']:.4f} | MEL: {m['sensitivity_MEL']:.4f} | "
-                    f"Czas: {eval_res.fit_predict_time_s:.2f}s"
+                    f"PR-AUC: {m['pr_auc_macro']:.4f} | pAUC@80: {mal_metrics['malignant_pauc_80_tpr']:.4f} | "
+                    f"MEL: {m['sensitivity_MEL']:.4f} | Czas: {eval_res.fit_predict_time_s:.2f}s"
                 )
 
     return results
@@ -367,6 +458,17 @@ def _instantiate_classifier_from_params(
             ensemble=False,
         )
 
+    if canonical == "HistGradientBoosting":
+        return HistGradientBoostingClassifier(
+            max_iter=int(params["max_iter"]),
+            max_depth=int(params["max_depth"]),
+            min_samples_leaf=int(params["min_samples_leaf"]),
+            l2_regularization=float(params["l2_regularization"]),
+            learning_rate=float(params["learning_rate"]),
+            class_weight=params.get("class_weight", None),
+            random_state=seed,
+        )
+
     raise ValueError(f"Nieznany model do optymalizacji Optuna: '{model_name}'.")
 
 
@@ -400,11 +502,19 @@ def _suggest_trial_params(
             params["gamma"] = trial.suggest_categorical("gamma", ["scale", "auto"])
         else:
             params["gamma"] = "scale"
+    elif canonical == "HistGradientBoosting":
+        # Silna regularyzacja bez niszczenia kalibracji (class_weight=None + zero-leakage prior scale)
+        params["max_iter"] = trial.suggest_int("max_iter", 100, 250, step=50)
+        params["max_depth"] = trial.suggest_int("max_depth", 3, 6)
+        params["min_samples_leaf"] = trial.suggest_int("min_samples_leaf", 25, 150)
+        params["l2_regularization"] = trial.suggest_float("l2_regularization", 2.0, 50.0, log=True)
+        params["learning_rate"] = trial.suggest_float("learning_rate", 0.02, 0.10, log=True)
+        params["class_weight"] = None
     else:
         raise ValueError(f"Nieznany model do optymalizacji Optuna: '{model_name}'.")
 
     ratio: Optional[float] = None
-    if tune_majority_ratio:
+    if tune_majority_ratio and canonical != "HistGradientBoosting":
         ratio = float(trial.suggest_float("max_majority_ratio", 2.0, 20.0))
 
     return params, ratio
@@ -442,10 +552,12 @@ def optimize_late_fusion_with_optuna(
     y = df["y_true"].to_numpy(dtype=int)
 
     # Weryfikacja czy dane są silnie niezbalansowane (sens strojenia max_majority_ratio)
+    # GBDT uczy się na 100% danych bez podpróbkowania klasy dominującej
     _, counts = np.unique(y, return_counts=True)
     imbalance_ratio = float(counts.max() / max(1, counts.sum() - counts.max())) if len(counts) > 1 else 1.0
     effective_tune_ratio = bool(
-        tune_majority_ratio
+        canonical_model != "HistGradientBoosting"
+        and tune_majority_ratio
         and max_majority_ratio is not None
         and max_majority_ratio > 0
         and imbalance_ratio > 2.0
@@ -475,7 +587,7 @@ def optimize_late_fusion_with_optuna(
             cat_meta_cols=cat_meta_cols,
         )
 
-        eval_res, _ = evaluate_fusion_pipeline_cv(
+        eval_res, trial_oof_probs = evaluate_fusion_pipeline_cv(
             pipeline_template=pipe,
             df=df,
             y=y,
@@ -488,12 +600,21 @@ def optimize_late_fusion_with_optuna(
             seed=seed,
         )
 
-        for metric_k, metric_v in eval_res.metrics.items():
+        trial_metrics = eval_res.metrics
+        if _needs_prior_calibration(clf, y):
+            cal_probs, _, _ = _zero_leakage_prior_calibrate_oof(
+                y=y, oof_probs=trial_oof_probs, splits=splits, metric=metric
+            )
+            trial_metrics = dict(compute_medical_metrics(y, cal_probs, class_names=class_names))
+            trial_metrics["roc_auc_ovr"] = eval_res.metrics["roc_auc_ovr"]
+            trial_metrics["pr_auc_macro"] = eval_res.metrics["pr_auc_macro"]
+
+        for metric_k, metric_v in trial_metrics.items():
             trial.set_user_attr(metric_k, float(metric_v))
         trial.set_user_attr("fit_predict_time_s", float(eval_res.fit_predict_time_s))
         trial.set_user_attr("n_input_features", int(eval_res.n_input_features))
 
-        return float(eval_res.metrics[metric])
+        return float(trial_metrics[metric])
 
     sampler = optuna.samplers.TPESampler(seed=seed)
     study = optuna.create_study(
@@ -528,7 +649,7 @@ def optimize_late_fusion_with_optuna(
     )
 
     # Powtórna czysta ewaluacja CV najlepszej konfiguracji dla spójnych metryk OOF
-    best_cv_res, _ = evaluate_fusion_pipeline_cv(
+    best_cv_res, best_oof_probs = evaluate_fusion_pipeline_cv(
         pipeline_template=best_pipe_template,
         df=df,
         y=y,
@@ -541,24 +662,42 @@ def optimize_late_fusion_with_optuna(
         seed=seed,
     )
 
+    best_mal_metrics = compute_malignant_binary_metrics(y, best_oof_probs, class_names=class_names)
+    best_bio_metrics = compute_biopsied_subset_metrics(y, best_oof_probs, class_names=class_names)
+
+    # Zero-leakage post-processing kalibracji progu klasy dominującej (strojenie skali na train_idx foldu)
+    cal_oof_probs, median_prior_scale, maj_cls_id = _zero_leakage_prior_calibrate_oof(
+        y=y, oof_probs=best_oof_probs, splits=splits, metric=metric
+    )
+    prior_calibrated_metrics = dict(compute_medical_metrics(y, cal_oof_probs, class_names=class_names))
+    prior_calibrated_metrics["roc_auc_ovr"] = best_cv_res.metrics["roc_auc_ovr"]
+    prior_calibrated_metrics["pr_auc_macro"] = best_cv_res.metrics["pr_auc_macro"]
+
+    reported_metrics = (
+        prior_calibrated_metrics if _needs_prior_calibration(best_clf, y) else best_cv_res.metrics
+    )
+
     tuned_result = ModalityEvaluationResult(
         modality_key="late_fusion_optuna",
         modality_label="Fuzja (Optuna)",
         classifier_name=f"{canonical_model} (Optuna)",
         n_input_features=best_cv_res.n_input_features,
-        metrics=best_cv_res.metrics,
+        metrics=reported_metrics,
         fit_predict_time_s=best_cv_res.fit_predict_time_s,
         is_tuned=True,
         n_samples_eval=best_cv_res.n_samples_eval,
         n_folds=best_cv_res.n_folds,
+        malignant_metrics=best_mal_metrics,
+        biopsied_metrics=best_bio_metrics,
     )
 
     # Finalny refit meta-klasyfikatora na całym zbiorze OOF do zapisu w .joblib
     all_indices = np.arange(len(df))
+    final_fit_ratio = None if canonical_model == "HistGradientBoosting" else best_ratio
     fit_indices = subsample_majority_class(
         indices=all_indices,
         y=y,
-        max_majority_ratio=best_ratio,
+        max_majority_ratio=final_fit_ratio,
         seed=seed,
     )
     fitted_best_pipeline = clone(best_pipe_template)
@@ -573,6 +712,11 @@ def optimize_late_fusion_with_optuna(
         "optimization_time_s": float(opt_elapsed_s),
         "best_params": best_params,
         "best_cv_metrics": best_cv_res.metrics,
+        "best_malignant_metrics": best_mal_metrics,
+        "best_biopsied_metrics": best_bio_metrics,
+        "majority_prior_scale_median": median_prior_scale,
+        "majority_class_idx": int(maj_cls_id),
+        "prior_calibrated_cv_metrics": prior_calibrated_metrics,
         "fit_samples_final_model": int(len(fit_indices)),
     }
 
@@ -582,7 +726,13 @@ def optimize_late_fusion_with_optuna(
             f"\n[Optuna BEST] {canonical_model} (trial #{best_trial.number}, {n_trials} trials, "
             f"{opt_elapsed_s:.1f}s) | {metric.upper()}: {m[metric]:.4f} | "
             f"ROC-AUC: {m['roc_auc_ovr']:.4f} | PR-AUC: {m['pr_auc_macro']:.4f} | "
+            f"pAUC@80: {best_mal_metrics['malignant_pauc_80_tpr']:.4f} | "
             f"F1: {m['f1_macro']:.4f} | MEL: {m['sensitivity_MEL']:.4f}"
+        )
+        print(
+            f"  [Zero-leakage prior scale={median_prior_scale:.3f}] "
+            f"MCC: {prior_calibrated_metrics['mcc']:.4f} | "
+            f"F1-macro: {prior_calibrated_metrics['f1_macro']:.4f}"
         )
         print(f"  Najlepsze parametry: {best_params}")
 
@@ -684,8 +834,8 @@ def format_fusion_comparison_markdown(
         "",
         "## Podsumowanie główne: Tylko obraz vs Tylko klinika vs Fuzja",
         "",
-        "| Modalność | Najlepszy model | Wymiar (D) | ROC-AUC (OvR) | PR-AUC (macro) | MCC | F1 (macro) | Czułość (macro) | Czułość MEL | Specyficzność (macro) | Accuracy |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Modalność | Najlepszy model | Wymiar (D) | ROC-AUC (OvR) | PR-AUC (macro) | pAUC@80%TPR | MCC | F1 (macro) | Czułość (macro) | Czułość MEL | Specyficzność (macro) | Accuracy |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
 
     summary_rows: List[Tuple[str, ModalityEvaluationResult]] = []
@@ -699,9 +849,14 @@ def format_fusion_comparison_markdown(
 
     for label, res in summary_rows:
         m = res.metrics
+        pauc_str = (
+            f"{res.malignant_metrics['malignant_pauc_80_tpr']:.4f}"
+            if res.malignant_metrics is not None
+            else "—"
+        )
         lines.append(
             f"| {label} | {res.classifier_name} | {res.n_input_features} | "
-            f"{m['roc_auc_ovr']:.4f} | {m['pr_auc_macro']:.4f} | {m['mcc']:.4f} | "
+            f"{m['roc_auc_ovr']:.4f} | {m['pr_auc_macro']:.4f} | {pauc_str} | {m['mcc']:.4f} | "
             f"{m['f1_macro']:.4f} | {m['sensitivity_macro']:.4f} | {m['sensitivity_MEL']:.4f} | "
             f"{m['specificity_macro']:.4f} | {m['accuracy']:.4f} |"
         )
@@ -709,22 +864,70 @@ def format_fusion_comparison_markdown(
     lines.extend(
         [
             "",
-            "## Pełne porównanie klasyfikatorów (`LogisticRegression`, `SVC`, `RandomForestClassifier`)",
+            "## Pełne porównanie klasyfikatorów (`LogisticRegression`, `SVC`, `RandomForestClassifier`, `HistGradientBoostingClassifier`)",
             "",
-            "| Modalność | Klasyfikator | Wymiar (D) | ROC-AUC (OvR) | PR-AUC (macro) | MCC | F1 (macro) | Czułość (macro) | Czułość MEL | Specyficzność (macro) | Accuracy | Czas [s] |",
-            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| Modalność | Klasyfikator | Wymiar (D) | ROC-AUC (OvR) | PR-AUC (macro) | pAUC@80%TPR | MCC | F1 (macro) | Czułość (macro) | Czułość MEL | Specyficzność (macro) | Accuracy | Czas [s] |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
 
     for res in [*baseline_results, tuned_result]:
         m = res.metrics
+        pauc_str = (
+            f"{res.malignant_metrics['malignant_pauc_80_tpr']:.4f}"
+            if res.malignant_metrics is not None
+            else "—"
+        )
         time_str = "—" if res.fit_predict_time_s == 0.0 else f"{res.fit_predict_time_s:.2f}"
         lines.append(
             f"| {res.modality_label} | {res.classifier_name} | {res.n_input_features} | "
-            f"{m['roc_auc_ovr']:.4f} | {m['pr_auc_macro']:.4f} | {m['mcc']:.4f} | "
+            f"{m['roc_auc_ovr']:.4f} | {m['pr_auc_macro']:.4f} | {pauc_str} | {m['mcc']:.4f} | "
             f"{m['f1_macro']:.4f} | {m['sensitivity_macro']:.4f} | {m['sensitivity_MEL']:.4f} | "
             f"{m['specificity_macro']:.4f} | {m['accuracy']:.4f} | {time_str} |"
         )
+
+    # Dodatkowa tabela: Binarna detekcja nowotworów złośliwych (oficjalna metryka Kaggle ISIC 2024)
+    if any(res.malignant_metrics is not None for _, res in summary_rows):
+        lines.extend(
+            [
+                "",
+                "## Binarna detekcja nowotworów złośliwych (oficjalna metryka Kaggle ISIC 2024: `pAUC@80%TPR`)",
+                "",
+                "| Modalność | Model | pAUC@80%TPR (max 0.20) | Malignant ROC-AUC | Malignant PR-AUC | Malignant Best MCC |",
+                "|---|---|---:|---:|---:|---:|",
+            ]
+        )
+        for label, res in summary_rows:
+            if res.malignant_metrics is None:
+                continue
+            mm = res.malignant_metrics
+            lines.append(
+                f"| {label} | {res.classifier_name} | {mm['malignant_pauc_80_tpr']:.4f} | "
+                f"{mm['malignant_roc_auc']:.4f} | {mm['malignant_pr_auc']:.4f} | "
+                f"{mm['malignant_best_mcc']:.4f} |"
+            )
+
+    # Dodatkowa tabela: Podzbiór 6 klas po biopsji (bez Benign unspecified — odpowiednik ISIC 2019)
+    biopsied_rows = [(label, res) for label, res in summary_rows if res.biopsied_metrics is not None]
+    if biopsied_rows:
+        n_bio = int(biopsied_rows[0][1].biopsied_metrics.get("n_samples", 0))  # type: ignore[union-attr]
+        lines.extend(
+            [
+                "",
+                f"## Ewaluacja wieloklasowa na podzbiorze zmian po biopsji (bez `Benign (unspecified)`, N={n_bio:,} — odpowiednik ISIC 2019)",
+                "",
+                "| Modalność | Model | ROC-AUC (OvR) | PR-AUC (macro) | MCC | F1 (macro) | Czułość MEL |",
+                "|---|---|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for label, res in biopsied_rows:
+            bm = res.biopsied_metrics
+            assert bm is not None
+            lines.append(
+                f"| {label} | {res.classifier_name} | {bm['roc_auc_ovr']:.4f} | "
+                f"{bm['pr_auc_macro']:.4f} | {bm['mcc']:.4f} | {bm['f1_macro']:.4f} | "
+                f"{bm['sensitivity_MEL']:.4f} |"
+            )
 
     # Podsumowanie Optuny
     base_score = (
@@ -732,6 +935,16 @@ def format_fusion_comparison_markdown(
     )
     tuned_score = tuned_result.metrics.get(target_metric, 0.0)
     delta_score = tuned_score - base_score
+
+    prior_cal_lines: List[str] = []
+    if "prior_calibrated_cv_metrics" in optuna_summary:
+        pcm = optuna_summary["prior_calibrated_cv_metrics"]
+        med_scale = float(optuna_summary.get("majority_prior_scale_median", 1.0))
+        prior_cal_lines.append(
+            f"- **Zero-leakage kalibracja progu klasy dominującej (`scale={med_scale:.3f}`):** "
+            f"MCC = **`{pcm['mcc']:.4f}`**, F1 (macro) = **`{pcm['f1_macro']:.4f}`**, "
+            f"Czułość MEL = `{pcm['sensitivity_MEL']:.4f}`"
+        )
 
     lines.extend(
         [
@@ -743,6 +956,7 @@ def format_fusion_comparison_markdown(
             f"- **Najlepsza próba:** `trial #{optuna_summary['best_trial_number']}` z `{optuna_summary['n_trials']}` prób "
             f"(czas strojenia: `{optuna_summary['optimization_time_s']:.2f}s`)",
             f"- **Wynik przed vs po Optunie (`{target_metric}`):** `{base_score:.4f}` → **`{tuned_score:.4f}`** (`{delta_score:+.4f}`)",
+            *prior_cal_lines,
             f"- **Najlepsze hiperparametry:** `{json.dumps(optuna_summary['best_params'], ensure_ascii=False)}`",
             f"- **Historia wszystkich prób:** `{optuna_history_path}`",
             "",
@@ -816,8 +1030,23 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default="auto",
         help=(
             "Model do strojenia w Optunie ('auto' wybiera najlepszy z bazowego Late Fusion, "
-            "lub jawnie: 'LogisticRegression', 'SVC', 'RandomForest')."
+            "lub jawnie: 'LogisticRegression', 'SVC', 'RandomForest', 'HistGradientBoosting')."
         ),
+    )
+    parser.add_argument(
+        "--no-tbp-features",
+        action="store_true",
+        help="Wyłącza dołączanie przedbiopsyjnych cech morfometrycznych 3D-TBP (tbp_lv_*).",
+    )
+    parser.add_argument(
+        "--no-ugly-duckling",
+        action="store_true",
+        help="Wyłącza bezwyciekowe cechy wewnątrzpacjenckie 'Ugly Duckling' (*_pat_z, patient_lesion_count).",
+    )
+    parser.add_argument(
+        "--no-gbdt",
+        action="store_true",
+        help="Wyłącza regularyzowany HistGradientBoostingClassifier (GBDT na 100%% próbek).",
     )
     parser.add_argument(
         "--n-trials",
@@ -913,6 +1142,8 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Path]:
         metadata_path=args.metadata_path,
         class_weights_path=args.class_weights_path,
         seed=args.seed,
+        include_tbp_features=not args.no_tbp_features,
+        add_ugly_duckling=not args.no_ugly_duckling,
     )
 
     max_maj_ratio = args.max_majority_ratio if args.max_majority_ratio > 0 else None
@@ -930,6 +1161,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Path]:
     classifiers = get_late_fusion_classifiers(
         seed=args.seed,
         rf_estimators=args.rf_estimators,
+        include_gbdt=not args.no_gbdt,
     )
 
     baseline_results = evaluate_modalities_benchmark(

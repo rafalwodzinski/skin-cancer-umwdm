@@ -2,7 +2,7 @@ import os
 import csv
 import json
 from pathlib import Path
-from typing import Dict, Union, Sequence, Optional, Any, List
+from typing import Dict, Union, Sequence, Optional, Any, List, Tuple
 import numpy as np
 
 import matplotlib
@@ -243,6 +243,177 @@ def compute_medical_metrics(
     })
 
     return metrics
+
+
+def compute_isic2024_pauc(
+    y_true_binary: Union[Sequence, np.ndarray],
+    y_score: Union[Sequence, np.ndarray],
+    min_tpr: float = 0.80,
+) -> float:
+    """
+    Oblicza oficjalną metrykę konkursu Kaggle ISIC 2024: częściowe pole pod krzywą ROC
+    powyżej zadanego progu czułości (`pAUC@80%TPR`, zakres `[0.0, 1.0 - min_tpr]`,
+    tj. maksymalnie `0.20` dla `min_tpr=0.80`).
+    """
+    y_bin = np.asarray(y_true_binary, dtype=int)
+    scores = np.asarray(y_score, dtype=np.float64)
+    if len(y_bin) == 0 or len(np.unique(y_bin)) < 2:
+        return 0.0
+    max_fpr = float(1.0 - min_tpr)
+    v_gt = np.abs(y_bin - 1)
+    p_gt = -scores
+    # Częściowe pole pod krzywą ROC dla odwróconych etykiet (odpowiada TPR >= min_tpr)
+    partial_auc_scaled = float(roc_auc_score(v_gt, p_gt, max_fpr=max_fpr))
+    # Odsziftowanie normalizacji McClish stosowanej przez sklearn do surowego pAUC w [0, max_fpr]
+    min_area = 0.5 * (max_fpr ** 2)
+    max_area = max_fpr
+    raw_pauc = min_area + (partial_auc_scaled - 0.5) * 2.0 * (max_area - min_area)
+    return float(np.clip(raw_pauc, 0.0, max_area))
+
+
+def compute_malignant_binary_metrics(
+    y_true: Union[Sequence, np.ndarray],
+    y_prob: Union[Sequence, np.ndarray],
+    class_names: Sequence[str],
+) -> Dict[str, float]:
+    """
+    Wyznacza binarne metryki złośliwości (wszystkie klasy `Malignant`/`MEL`/`BCC`/`SCC` vs reszta),
+    w tym oficjalną metrykę Kaggle ISIC 2024 `pauc_80_tpr`, `roc_auc`, `pr_auc` i optymalny `best_mcc`.
+    """
+    y_arr = np.asarray(y_true, dtype=int)
+    probs = np.asarray(y_prob, dtype=np.float64)
+    mal_indices = [
+        i
+        for i, name in enumerate(class_names)
+        if any(
+            token in str(name).lower()
+            for token in ("malignant", "melanoma", "basal cell", "squamous")
+        )
+        or str(name).strip().upper() in {"MEL", "BCC", "SCC"}
+    ]
+    if not mal_indices or probs.ndim != 2:
+        return {
+            "malignant_roc_auc": 0.0,
+            "malignant_pr_auc": 0.0,
+            "malignant_pauc_80_tpr": 0.0,
+            "malignant_best_mcc": 0.0,
+            "malignant_best_threshold": 0.5,
+        }
+
+    y_mal = np.isin(y_arr, mal_indices).astype(int)
+    p_mal = np.clip(probs[:, mal_indices].sum(axis=1), 0.0, 1.0)
+    if len(np.unique(y_mal)) < 2:
+        return {
+            "malignant_roc_auc": 0.0,
+            "malignant_pr_auc": 0.0,
+            "malignant_pauc_80_tpr": 0.0,
+            "malignant_best_mcc": 0.0,
+            "malignant_best_threshold": 0.5,
+        }
+
+    roc_auc = float(roc_auc_score(y_mal, p_mal))
+    pr_auc = float(average_precision_score(y_mal, p_mal))
+    pauc_80 = compute_isic2024_pauc(y_mal, p_mal, min_tpr=0.80)
+
+    best_mcc = -1.0
+    best_th = 0.5
+    quantiles = np.unique(np.concatenate([np.linspace(0.01, 0.95, 48), np.quantile(p_mal, np.linspace(0.95, 0.999, 25))]))
+    for th in quantiles:
+        m = float(matthews_corrcoef(y_mal, (p_mal >= th).astype(int)))
+        if m > best_mcc:
+            best_mcc = m
+            best_th = float(th)
+
+    return {
+        "malignant_roc_auc": roc_auc,
+        "malignant_pr_auc": pr_auc,
+        "malignant_pauc_80_tpr": pauc_80,
+        "malignant_best_mcc": best_mcc,
+        "malignant_best_threshold": best_th,
+    }
+
+
+def compute_biopsied_subset_metrics(
+    y_true: Union[Sequence, np.ndarray],
+    y_prob: Union[Sequence, np.ndarray],
+    class_names: Sequence[str],
+) -> Optional[Dict[str, float]]:
+    """
+    Oblicza metryki wieloklasowe wyłącznie na podzbiorze zmian poddanych biopsji/weryfikacji
+    (z wyłączeniem dominującej klasy `Benign (unspecified)` — bezpośredni odpowiednik ISIC 2019).
+    Zwraca `None`, jeśli klasa `Benign (unspecified)` nie występuje w `class_names`.
+    """
+    unspec_indices = [
+        i for i, name in enumerate(class_names) if "unspecified" in str(name).lower()
+    ]
+    if not unspec_indices or len(class_names) < 3:
+        return None
+
+    unspec_idx = unspec_indices[0]
+    y_arr = np.asarray(y_true, dtype=int)
+    probs = np.asarray(y_prob, dtype=np.float64)
+    keep_mask = y_arr != unspec_idx
+    if int(keep_mask.sum()) < 2:
+        return None
+
+    keep_cols = [i for i in range(len(class_names)) if i != unspec_idx]
+    col_remap = {old_i: new_i for new_i, old_i in enumerate(keep_cols)}
+    y_sub = np.array([col_remap[int(lbl)] for lbl in y_arr[keep_mask]], dtype=int)
+    p_sub = probs[keep_mask][:, keep_cols]
+    p_sub = p_sub / np.clip(p_sub.sum(axis=1, keepdims=True), 1e-12, None)
+    sub_names = [str(class_names[i]) for i in keep_cols]
+
+    metrics = dict(compute_medical_metrics(y_sub, p_sub, sub_names))
+    metrics["n_samples"] = float(keep_mask.sum())
+    return metrics
+
+
+def tune_majority_prior_scale(
+    y_true: Union[Sequence, np.ndarray],
+    y_prob: Union[Sequence, np.ndarray],
+    metric: str = "mcc",
+) -> Tuple[float, int]:
+    """
+    Wyznacza optymalny skalarny mnożnik prawdopodobieństwa klasy dominującej (`scale * p_maj`),
+    kompensujący przesunięcie rozkładu a priori po balansowaniu/kalibracji pod kątem `mcc` lub `f1_macro`.
+    """
+    y_arr = np.asarray(y_true, dtype=int)
+    probs = np.asarray(y_prob, dtype=np.float64)
+    if len(y_arr) == 0 or probs.ndim != 2:
+        return 1.0, 0
+
+    unique, counts = np.unique(y_arr, return_counts=True)
+    maj_class = int(unique[int(np.argmax(counts))])
+
+    best_scale = 1.0
+    best_score = -float("inf")
+    grid = np.geomspace(0.02, 50.0, 45)
+    for scale in grid:
+        adj = probs.copy()
+        adj[:, maj_class] *= float(scale)
+        preds = np.argmax(adj, axis=1)
+        if metric == "f1_macro":
+            score = float(f1_score(y_arr, preds, average="macro", zero_division=0))
+        else:
+            score = float(matthews_corrcoef(y_arr, preds))
+        if score > best_score:
+            best_score = score
+            best_scale = float(scale)
+    return best_scale, maj_class
+
+
+def apply_majority_prior_scale(
+    y_prob: np.ndarray,
+    scale: float,
+    majority_class: int = 0,
+) -> np.ndarray:
+    """Stosuje mnożnik klasy dominującej i renormalizuje rozkład prawdopodobieństw do sumy 1.0."""
+    adj = np.asarray(y_prob, dtype=np.float64).copy()
+    if adj.ndim == 2 and 0 <= majority_class < adj.shape[1]:
+        adj[:, majority_class] *= float(scale)
+        row_sums = np.clip(adj.sum(axis=1, keepdims=True), 1e-12, None)
+        adj = adj / row_sums
+    return adj
 
 
 def plot_confusion_matrix(

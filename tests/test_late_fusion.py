@@ -275,4 +275,59 @@ def test_late_fusion_cli_end_to_end_dod_on_mock_parquet(tmp_path: Path):
     assert "Logistic Regression" in report_text
     assert "SVC" in report_text
     assert "Random Forest" in report_text
+    assert "HistGradientBoosting" in report_text
+    assert "pAUC@80%TPR" in report_text
     assert "Optuna" in report_text
+
+
+def test_ugly_duckling_tbp_detection_and_zero_leakage_clinical_only():
+    """
+    Weryfikuje:
+    1. Wykrywanie numerycznych cech tbp_lv_* z wykluczeniem tbp_lv_dnn_lesion_confidence i kolumn tekstowych.
+    2. Generowanie cech wewnątrzpacjenckich Ugly Duckling (*_pat_z, patient_lesion_count).
+    3. Ścisłe wykluczenie pochodnych CNN (prob_*_pat_z) z potoku 'Tylko klinika' (zero-leakage ablacji).
+    """
+    from src.models.feature_fusion import add_ugly_duckling_features, detect_tbp_numeric_columns
+    from src.models.late_fusion import build_clinical_only_pipeline, get_late_fusion_classifiers
+
+    df = pd.DataFrame(
+        {
+            "patient_id": ["P1", "P1", "P2", "P2"],
+            "age_approx": [45.0, 45.0, 70.0, 70.0],
+            "clin_size_long_diam_mm": [3.0, 9.0, 4.0, 8.0],
+            "sex": ["male", "male", "female", "female"],
+            "tbp_lv_A": [10.0, 20.0, 12.0, 18.0],
+            "tbp_lv_location": pd.Series(["Torso", "Torso", "Head", "Head"], dtype="string"),
+            "tbp_lv_dnn_lesion_confidence": [99.0, 98.0, 97.0, 96.0],
+            "prob_Benign": [0.9, 0.2, 0.85, 0.3],
+            "prob_MEL": [0.1, 0.8, 0.15, 0.7],
+        }
+    )
+
+    tbp_cols = detect_tbp_numeric_columns(df)
+    assert tbp_cols == ["tbp_lv_A"]
+    assert "tbp_lv_dnn_lesion_confidence" not in tbp_cols
+    assert "tbp_lv_location" not in tbp_cols
+
+    df_ud, ud_cols = add_ugly_duckling_features(df, prob_cols=["prob_Benign", "prob_MEL"])
+    assert "patient_lesion_count" in ud_cols
+    assert "clin_size_long_diam_mm_pat_z" in ud_cols
+    assert "prob_MEL_pat_z" in ud_cols
+
+    num_meta_cols = ["age_approx", "clin_size_long_diam_mm", *tbp_cols, *ud_cols]
+    clfs = get_late_fusion_classifiers(seed=42, rf_estimators=10, n_jobs=1, include_gbdt=True)
+    assert "HistGradientBoosting" in clfs
+
+    clin_pipe = build_clinical_only_pipeline(
+        classifier=clfs["HistGradientBoosting"],
+        num_meta_cols=num_meta_cols,
+        cat_meta_cols=["sex"],
+    )
+    preprocessor = clin_pipe.named_steps["preprocessor"]
+    clin_num_transformer_cols = [
+        cols for name, _, cols in preprocessor.transformers if name == "clinical_num"
+    ][0]
+    assert "clin_size_long_diam_mm_pat_z" in clin_num_transformer_cols
+    assert "tbp_lv_A" in clin_num_transformer_cols
+    assert not any(c.startswith("prob_") for c in clin_num_transformer_cols)
+

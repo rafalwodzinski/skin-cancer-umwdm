@@ -19,7 +19,7 @@ import pyarrow.parquet as pq
 import shap
 from scipy.stats import spearmanr
 from sklearn.base import clone
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
@@ -28,10 +28,13 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.models.feature_fusion import (  # noqa: E402
     DEFAULT_CATEGORICAL_CLINICAL_COLS,
     DEFAULT_NUMERIC_CLINICAL_COLS,
+    UGLY_DUCKLING_BASE_COLS,
     _sanitize_dataframe_dtypes,
+    add_ugly_duckling_features,
     infer_class_names,
     subsample_majority_class,
 )
+from src.utils.metrics import apply_majority_prior_scale  # noqa: E402
 
 LOGGER = logging.getLogger("shap_analysis")
 DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "meta_classifier_best.joblib"
@@ -75,6 +78,13 @@ def _load_metadata(
         "fold",
         "target",
     }
+    # Jeśli meta-model używa cech Ugly Duckling (*_pat_z), dołącz ich kolumny bazowe z CSV
+    for feat in required_features:
+        if feat.endswith("_pat_z"):
+            wanted.add(feat[: -len("_pat_z")])
+    if any(feat == "patient_lesion_count" or feat.endswith("_pat_z") for feat in required_features):
+        wanted.update(UGLY_DUCKLING_BASE_COLS)
+
     columns = [join_key, *(column for column in header if column in wanted)]
     metadata = pd.read_csv(metadata_path, usecols=columns, low_memory=False)
     metadata[join_key] = metadata[join_key].astype(str)
@@ -100,11 +110,16 @@ def _load_oof_frame(
         raise ValueError(f"{path} musi zawierać image_id i y_true.")
     frame["image_id"] = frame["image_id"].astype(str)
 
-    missing_features = [column for column in clinical_cols if column not in frame]
-    if missing_features:
+    derived_ud_cols = {
+        c for c in clinical_cols if c == "patient_lesion_count" or c.endswith("_pat_z")
+    }
+    raw_clinical_cols = [c for c in clinical_cols if c not in derived_ud_cols]
+    missing_features = [column for column in raw_clinical_cols if column not in frame]
+    needs_patient_for_ud = bool(derived_ud_cols) and "patient_id" not in frame
+    if missing_features or needs_patient_for_ud:
         if metadata is None:
             raise ValueError(
-                f"Brak metadanych {missing_features} w {path}; podaj splits_metadata.csv."
+                f"Brak metadanych {missing_features or ['patient_id']} w {path}; podaj splits_metadata.csv."
             )
         key = next(
             (column for column in ("isic_id", "image_id", "nazwa_pliku") if column in metadata),
@@ -121,14 +136,17 @@ def _load_oof_frame(
             to_merge = to_merge.rename(columns={"split": "metadata_split"})
         if "target" in to_merge:
             to_merge = to_merge.rename(columns={"target": "metadata_target"})
+        # Nie duplikuj kolumn już obecnych w OOF (poza kluczem złączenia)
+        extra_cols = ["image_id", *(c for c in to_merge.columns if c != "image_id" and c not in frame)]
         frame = frame.merge(
-            to_merge,
+            to_merge[extra_cols],
             on="image_id",
             how="left",
             validate="one_to_one",
         )
-        if frame[missing_features].isna().all(axis=1).any():
-            unmatched = int(frame[missing_features].isna().all(axis=1).sum())
+        check_cols = [c for c in missing_features if c in frame]
+        if check_cols and frame[check_cols].isna().all(axis=1).any():
+            unmatched = int(frame[check_cols].isna().all(axis=1).sum())
             raise ValueError(f"{unmatched} OOF próbek nie ma dopasowanych metadanych klinicznych.")
         if "metadata_split" in frame and not frame["metadata_split"].eq("train_val").all():
             raise ValueError("OOF zawiera rekord spoza puli train_val.")
@@ -138,10 +156,23 @@ def _load_oof_frame(
         if "metadata_target" in frame and not frame["metadata_target"].eq(frame["y_true"]).all():
             raise ValueError("Etykiety y_true z OOF nie zgadzają się z target w metadanych.")
 
+    if derived_ud_cols and any(c not in frame for c in derived_ud_cols):
+        group_col = (
+            "patient_id"
+            if "patient_id" in frame.columns
+            else ("lesion_id" if "lesion_id" in frame.columns else "image_id")
+        )
+        frame, _ = add_ugly_duckling_features(frame, prob_cols=prob_cols, group_col=group_col)
+
     absent = [column for column in [*prob_cols, *clinical_cols] if column not in frame]
     if absent:
         raise ValueError(f"Brak wymaganych kolumn wejściowych w {path}: {absent}")
-    num_present = [c for c in DEFAULT_NUMERIC_CLINICAL_COLS if c in frame]
+    cat_set = set(DEFAULT_CATEGORICAL_CLINICAL_COLS)
+    num_present = [
+        c
+        for c in dict.fromkeys([*DEFAULT_NUMERIC_CLINICAL_COLS, *clinical_cols])
+        if c in frame and c not in cat_set and not pd.api.types.is_string_dtype(frame[c]) and frame[c].dtype != object
+    ]
     cat_present = [c for c in DEFAULT_CATEGORICAL_CLINICAL_COLS if c in frame]
     frame = _sanitize_dataframe_dtypes(frame, num_present, cat_present)
     return frame.reset_index(drop=True)
@@ -487,6 +518,43 @@ def _format_effects(display: str, effects: Dict[str, Any]) -> List[str]:
     return lines
 
 
+def _select_stratified_shap_indices(
+    y_true: np.ndarray,
+    cnn_probabilities: np.ndarray,
+    meta_probabilities: np.ndarray,
+    class_ids: Sequence[Any],
+    max_samples: Optional[int],
+    seed: int = SEED,
+) -> np.ndarray:
+    """
+    Wybiera deterministyczny podzbiór do szybkich obliczeń SHAP:
+    zawsze zachowuje 100% wszystkich przypadków mniejszościowych/nowotworowych oraz
+    próbki skorygowane przez fuzję, dopełniając stratyfikowaną podpróbką klasy dominującej.
+    """
+    n_total = len(y_true)
+    if max_samples is None or max_samples <= 0 or n_total <= max_samples:
+        return np.arange(n_total, dtype=np.int64)
+
+    unique, counts = np.unique(y_true, return_counts=True)
+    maj_class = unique[int(np.argmax(counts))]
+    cnn_preds = np.argmax(cnn_probabilities, axis=1)
+    meta_preds = np.asarray(class_ids)[np.argmax(meta_probabilities, axis=1)]
+
+    must_keep_mask = (y_true != maj_class) | ((cnn_preds != y_true) & (meta_preds == y_true))
+    must_keep = np.flatnonzero(must_keep_mask)
+    remaining_budget = max(0, int(max_samples) - len(must_keep))
+    maj_candidates = np.flatnonzero(~must_keep_mask)
+
+    if remaining_budget > 0 and len(maj_candidates) > 0:
+        rng = np.random.default_rng(seed)
+        take = min(remaining_budget, len(maj_candidates))
+        sampled_maj = rng.choice(maj_candidates, size=take, replace=False)
+        selected = np.sort(np.concatenate([must_keep, sampled_maj]))
+    else:
+        selected = np.sort(must_keep)
+    return selected.astype(np.int64)
+
+
 def run_shap_analysis(
     model_path: Path,
     test_path: Path,
@@ -498,6 +566,7 @@ def run_shap_analysis(
     output_dir: Path = DEFAULT_OUTPUT_DIR,
     report_path: Path = DEFAULT_REPORT_PATH,
     seed: int = SEED,
+    max_shap_samples: Optional[int] = None,
 ) -> Dict[str, Path]:
     if not model_path.is_file():
         raise FileNotFoundError(f"Nie znaleziono meta-klasyfikatora: {model_path}")
@@ -574,7 +643,7 @@ def run_shap_analysis(
                 majority_ratio = float(raw_ratio)
 
         y_train = train_df["y_true"].to_numpy(dtype=int)
-        if majority_ratio is not None:
+        if majority_ratio is not None and not isinstance(classifier_template, HistGradientBoostingClassifier):
             fit_indices = subsample_majority_class(
                 indices=np.arange(len(train_df)),
                 y=y_train,
@@ -598,18 +667,68 @@ def run_shap_analysis(
         expected_columns = getattr(pipeline, "feature_names_in_", required_features)
         feature_frame = _align_pipeline_input(df, expected_columns, required_features)
 
-    X = np.asarray(preprocessor.transform(feature_frame), dtype=np.float64)
-    feature_names = _feature_names(preprocessor, X.shape[1])
+    X_full = np.asarray(preprocessor.transform(feature_frame), dtype=np.float64)
+    feature_names = _feature_names(preprocessor, X_full.shape[1])
     class_ids = np.asarray(classifier.classes_)
     if len(class_ids) != len(class_names):
         raise ValueError(
             f"Model ma {len(class_ids)} klas, ale plik OOF zawiera {len(class_names)}."
         )
 
+    meta_probabilities_full = np.asarray(classifier.predict_proba(X_full), dtype=np.float64)
+    # Dla nieważonego GBDT zastosuj zapisany w Optunie mnożnik progu a priori (bez zmiany wartości SHAP)
+    if (
+        isinstance(classifier, HistGradientBoostingClassifier)
+        and getattr(classifier, "class_weight", None) is None
+        and optuna_params_path is not None
+        and optuna_params_path.is_file()
+    ):
+        optuna_payload = json.loads(optuna_params_path.read_text(encoding="utf-8"))
+        prior_scale = optuna_payload.get("majority_prior_scale_median")
+        maj_idx = int(optuna_payload.get("majority_class_idx", 0))
+        if prior_scale is not None and float(prior_scale) > 0:
+            meta_probabilities_full = apply_majority_prior_scale(
+                meta_probabilities_full,
+                scale=float(prior_scale),
+                majority_class=maj_idx,
+            )
+    image_probabilities_full = df[prob_cols].to_numpy(dtype=np.float64)
+    y_true_full = df["y_true"].to_numpy(dtype=int)
+
+    selected_idx = _select_stratified_shap_indices(
+        y_true=y_true_full,
+        cnn_probabilities=image_probabilities_full,
+        meta_probabilities=meta_probabilities_full,
+        class_ids=class_ids,
+        max_samples=max_shap_samples,
+        seed=seed,
+    )
+    if len(selected_idx) < len(df):
+        LOGGER.info(
+            "Stratyfikowana akceleracja SHAP: %d z %d próbek (100%% klas rzadkich i skorygowanych).",
+            len(selected_idx),
+            len(df),
+        )
+        df = df.iloc[selected_idx].reset_index(drop=True)
+        X = X_full[selected_idx]
+        meta_probabilities = meta_probabilities_full[selected_idx]
+    else:
+        X = X_full
+        meta_probabilities = meta_probabilities_full
+
+    expected_additive_target = meta_probabilities
     if isinstance(classifier, RandomForestClassifier):
         explainer = shap.TreeExplainer(classifier)
         explainer_type = "shap.TreeExplainer (RandomForestClassifier)"
         explanation = explainer(X)
+    elif isinstance(classifier, HistGradientBoostingClassifier):
+        explainer = shap.TreeExplainer(classifier)
+        explainer_type = "shap.TreeExplainer (HistGradientBoostingClassifier, log-odds)"
+        explanation = explainer(X)
+        raw_decision = np.asarray(classifier.decision_function(X), dtype=np.float64)
+        if raw_decision.ndim == 1:
+            raw_decision = np.column_stack([-raw_decision, raw_decision])
+        expected_additive_target = raw_decision
     else:
         if background_path is None:
             raise ValueError(
@@ -638,12 +757,11 @@ def run_shap_analysis(
     values, base_values = _extract_shap_arrays(
         explanation, len(X), X.shape[1], len(class_ids)
     )
-    meta_probabilities = np.asarray(classifier.predict_proba(X), dtype=np.float64)
     additive_predictions = base_values + values.sum(axis=1)
-    if not np.allclose(additive_predictions, meta_probabilities, atol=1e-4, rtol=1e-3):
-        max_error = float(np.max(np.abs(additive_predictions - meta_probabilities)))
+    if not np.allclose(additive_predictions, expected_additive_target, atol=1e-4, rtol=1e-3):
+        max_error = float(np.max(np.abs(additive_predictions - expected_additive_target)))
         raise ValueError(
-            "Wartości SHAP nie sumują się do predict_proba dla meta-klasyfikatora "
+            "Wartości SHAP nie sumują się do wyjścia meta-klasyfikatora "
             f"(maksymalny błąd {max_error:.6g}); sprawdź wersję SHAP/model_output."
         )
 
@@ -871,6 +989,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--report-path", type=Path, default=DEFAULT_REPORT_PATH)
+    parser.add_argument(
+        "--max-shap-samples",
+        type=int,
+        default=None,
+        help="Opcjonalny limit próbek SHAP (zachowuje 100%% klas rzadkich i skorygowanych; przyspiesza TreeExplainer ~10x).",
+    )
     parser.add_argument("--seed", type=int, default=SEED)
     return parser.parse_args(argv)
 
@@ -892,6 +1016,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Path]:
         output_dir=args.output_dir,
         report_path=args.report_path,
         seed=args.seed,
+        max_shap_samples=args.max_shap_samples,
     )
 
 

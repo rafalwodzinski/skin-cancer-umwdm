@@ -22,7 +22,9 @@ import cv2
 import numpy as np
 import pandas as pd
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
+
+DEFAULT_ISIC2024_IMG_SIZE = 160
 
 from src.data.dataset import (
     ISICDataset,
@@ -117,6 +119,33 @@ def infer_classes_metadata(
     return num_classes, [f"class_{i}" for i in range(num_classes)]
 
 
+def _select_stratified_val_indices(
+    targets: np.ndarray,
+    val_max_majority: Optional[int],
+    seed: int = 42,
+) -> Optional[List[int]]:
+    """
+    Tworzy deterministyczny podzbiór walidacyjny do szybkiej ewaluacji międzyepokowej:
+    zachowuje 100% wszystkich próbek klas mniejszościowych/nowotworowych oraz
+    `val_max_majority` losowo (deterministycznie) wybranych próbek klasy dominującej.
+    Zwraca `None`, gdy podpróbkowanie nie jest aktywne lub zbiór jest już mniejszy.
+    """
+    if val_max_majority is None or val_max_majority <= 0 or len(targets) == 0:
+        return None
+    unique, counts = np.unique(targets, return_counts=True)
+    if len(unique) < 2:
+        return None
+    maj_class = unique[int(np.argmax(counts))]
+    maj_idx = np.flatnonzero(targets == maj_class)
+    if len(maj_idx) <= val_max_majority:
+        return None
+    min_idx = np.flatnonzero(targets != maj_class)
+    rng = np.random.default_rng(seed)
+    sampled_maj = rng.choice(maj_idx, size=int(val_max_majority), replace=False)
+    combined = np.sort(np.concatenate([sampled_maj, min_idx]))
+    return combined.tolist()
+
+
 def build_dataloaders_for_fold(
     df: pd.DataFrame,
     fold_idx: int,
@@ -130,6 +159,9 @@ def build_dataloaders_for_fold(
     seed: int = 42,
     masks_dir: Optional[Path] = None,
     apply_mask: bool = False,
+    normalize_illumination: bool = False,
+    val_max_majority: Optional[int] = None,
+    use_persistent_workers: bool = False,
 ) -> Tuple[DataLoader, DataLoader, pd.DataFrame, pd.DataFrame, Optional[BalancedEpochSampler]]:
     """
     Tworzy loadery `(train_loader, val_loader, train_df, val_df, train_sampler)` obsługując oba schematy:
@@ -158,6 +190,7 @@ def build_dataloaders_for_fold(
             transform=train_tf,
             masks_dir=masks_dir,
             apply_mask=apply_mask,
+            normalize_illumination=normalize_illumination,
         )
         val_ds = ISICDataset(
             val_df,
@@ -165,6 +198,7 @@ def build_dataloaders_for_fold(
             transform=val_tf,
             masks_dir=masks_dir,
             apply_mask=apply_mask,
+            normalize_illumination=normalize_illumination,
         )
 
         train_sampler: Optional[BalancedEpochSampler] = None
@@ -179,6 +213,7 @@ def build_dataloaders_for_fold(
                 train_sampler = candidate_sampler
 
         pin_memory = device.type == "cuda"
+        persistent = bool(use_persistent_workers and num_workers > 0)
         effective_train_len = len(train_sampler) if train_sampler is not None else len(train_ds)
         drop_last = effective_train_len > batch_size
 
@@ -189,15 +224,24 @@ def build_dataloaders_for_fold(
             sampler=train_sampler,
             num_workers=num_workers,
             pin_memory=pin_memory,
+            persistent_workers=persistent,
             drop_last=drop_last,
         )
+        val_subset_indices = _select_stratified_val_indices(
+            targets=val_df["target"].to_numpy(),
+            val_max_majority=val_max_majority,
+            seed=seed + fold_idx,
+        )
+        fast_val_ds = Subset(val_ds, val_subset_indices) if val_subset_indices is not None else val_ds
         val_loader = DataLoader(
-            val_ds,
+            fast_val_ds,
             batch_size=batch_size,
             shuffle=False,
             num_workers=num_workers,
             pin_memory=pin_memory,
+            persistent_workers=persistent,
         )
+        val_loader.full_val_dataset = val_ds  # type: ignore[attr-defined]
         return train_loader, val_loader, train_df, val_df, train_sampler
 
     if uses_legacy_splits:
@@ -220,7 +264,7 @@ def build_dataloaders_for_fold(
     )
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Trening jednego foldu klasyfikatora wizyjnego z biblioteki timm."
     )
@@ -304,8 +348,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--img-size",
         type=int,
-        default=UNET_IMG_SIZE,
-        help=f"Docelowy rozmiar boku obrazu dla trybu ISIC 2024 (domyślnie: {UNET_IMG_SIZE}).",
+        default=DEFAULT_ISIC2024_IMG_SIZE,
+        help=f"Docelowy rozmiar boku obrazu dla trybu ISIC 2024 (domyślnie: {DEFAULT_ISIC2024_IMG_SIZE}, podzielny przez 16 i 32).",
+    )
+    parser.add_argument(
+        "--normalize-illumination",
+        action="store_true",
+        help="Włącza wyrównywanie średniej jasności RGB (domyślnie wyłączone, aby zachować ciemność czerniaka).",
+    )
+    parser.add_argument(
+        "--val-max-majority",
+        type=int,
+        default=10000,
+        help=(
+            "Limit próbek klasy dominującej w szybkiej walidacji międzyepokowej "
+            "(100%% klas rzadkich zachowane; końcowy OOF zawsze na 100%% pełnego foldu; <=0 wyłącza)."
+        ),
     )
     parser.add_argument(
         "--batch-size",
@@ -400,7 +458,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Pomija eksport pliku OOF .parquet z embeddingami i prawdopodobieństwami.",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def main() -> None:
@@ -464,19 +522,37 @@ def main() -> None:
         seed=args.seed,
         masks_dir=masks_dir,
         apply_mask=args.apply_mask,
+        normalize_illumination=args.normalize_illumination,
+        val_max_majority=(args.val_max_majority if args.val_max_majority > 0 else None),
+        use_persistent_workers=(not args.dry_run and args.max_batches is None),
     )
+    full_val_ds = getattr(val_loader, "full_val_dataset", None)
+    if full_val_ds is not None and len(val_loader.dataset) < len(full_val_ds):
+        oof_loader = DataLoader(
+            full_val_ds,
+            batch_size=args.batch_size,
+            shuffle=False,
+            num_workers=args.num_workers,
+            pin_memory=(device.type == "cuda"),
+        )
+        val_info = (
+            f"{len(val_loader.dataset)} próbek walidacji międzyepokowej "
+            f"(100% klas rzadkich + {args.val_max_majority} dominującej), "
+            f"{len(val_df)} próbek w końcowym OOF (100% pełny fold)"
+        )
+    else:
+        oof_loader = val_loader
+        val_info = f"{len(val_loader.dataset)} próbek walidacyjnych (100% pełny fold)"
+
     if train_sampler is not None:
         print(
             f"Dane załadowane: {len(train_loader.dataset)} próbek w puli treningowej "
             f"(BalancedEpochSampler: {len(train_sampler)} próbek/epokę = "
             f"{train_sampler.n_majority_epoch} dominującej + {train_sampler.n_minority_epoch} mniejszościowych), "
-            f"{len(val_loader.dataset)} próbek walidacyjnych (100% pełny fold)."
+            f"{val_info}."
         )
     else:
-        print(
-            f"Dane załadowane: {len(train_loader.dataset)} próbek treningowych, "
-            f"{len(val_loader.dataset)} próbek walidacyjnych."
-        )
+        print(f"Dane załadowane: {len(train_loader.dataset)} próbek treningowych, {val_info}.")
 
     model = get_model(
         num_classes=num_classes,
@@ -547,6 +623,7 @@ def main() -> None:
         canonical_checkpoint_name=checkpoint_name,
         max_batches=max_batches,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
+        oof_loader=oof_loader,
     )
 
     history, fold_predictions = trainer.train()
@@ -591,7 +668,7 @@ def main() -> None:
         else:
             extract_and_save_oof_parquet(
                 model=trainer.model,
-                dataloader=val_loader,
+                dataloader=oof_loader,
                 device=device,
                 image_ids=extract_image_ids(val_df),
                 class_names=class_names,

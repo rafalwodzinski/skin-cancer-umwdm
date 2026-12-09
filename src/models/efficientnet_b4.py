@@ -17,6 +17,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.models.extract_features import combine_oof_parquet_folds
 from src.models.late_fusion import main as run_late_fusion
+from src.utils.device_check import get_device
 from src.utils.metrics import compute_medical_metrics
 
 METRICS = (
@@ -172,10 +173,22 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=PROJECT_ROOT / "models/efficientnet_b4")
     parser.add_argument("--comparison-dir", type=Path, default=PROJECT_ROOT / "reports")
     parser.add_argument("--folds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
-    parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--gradient-accumulation-steps", type=int, default=8)
-    parser.add_argument("--num-workers", type=int, default=4)
-    parser.add_argument("--img-size", type=int, default=256)
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Rozmiar mikropartii (domyślnie auto: 64 na MPS, 8 na CUDA/CPU).",
+    )
+    parser.add_argument(
+        "--gradient-accumulation-steps",
+        type=int,
+        default=None,
+        help="Kroki akumulacji gradientów (domyślnie auto: 1 na MPS przy bs=64, 8 na CUDA przy bs=8).",
+    )
+    parser.add_argument("--num-workers", type=int, default=6)
+    parser.add_argument("--img-size", type=int, default=160)
+    parser.add_argument("--val-max-majority", type=int, default=10000)
+    parser.add_argument("--normalize-illumination", action="store_true")
     parser.add_argument("--warmup-epochs", type=int, default=3)
     parser.add_argument("--finetune-epochs", type=int, default=12)
     parser.add_argument("--warmup-patience", type=int, default=2)
@@ -210,7 +223,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if not args.folds or len(set(args.folds)) != len(args.folds) or min(args.folds) < 0:
         parser.error("--folds musi zawierać unikalne, nieujemne indeksy.")
-    if args.gradient_accumulation_steps < 1:
+    if args.batch_size is not None and args.batch_size < 1:
+        parser.error("--batch-size musi być dodatnie.")
+    if args.gradient_accumulation_steps is not None and args.gradient_accumulation_steps < 1:
         parser.error("--gradient-accumulation-steps musi być dodatnie.")
     if args.minority_repeat < 1:
         parser.error("--minority-repeat musi wynosić co najmniej 1.")
@@ -264,6 +279,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     for path in densenet_predictions.values():
         _read_predictions(path)
 
+    resolved_device = args.device or str(get_device())
+    if args.batch_size is None:
+        effective_batch_size = 64 if resolved_device.startswith("mps") else 8
+    else:
+        effective_batch_size = args.batch_size
+    if args.gradient_accumulation_steps is None:
+        effective_grad_accum = 1 if effective_batch_size >= 64 else max(1, 64 // effective_batch_size)
+    else:
+        effective_grad_accum = args.gradient_accumulation_steps
+
     efficientnet_oof_paths: Dict[int, Path] = {}
     efficientnet_prediction_paths: Dict[int, Path] = {}
     for fold in args.folds:
@@ -276,10 +301,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "--metadata-path", str(args.metadata_path),
             "--images-dir", str(args.images_dir),
             "--output-dir", str(fold_dir),
-            "--batch-size", str(args.batch_size),
-            "--gradient-accumulation-steps", str(args.gradient_accumulation_steps),
+            "--batch-size", str(effective_batch_size),
+            "--gradient-accumulation-steps", str(effective_grad_accum),
             "--num-workers", str(args.num_workers),
             "--img-size", str(args.img_size),
+            "--val-max-majority", str(args.val_max_majority),
             "--warmup-epochs", str(args.warmup_epochs),
             "--finetune-epochs", str(args.finetune_epochs),
             "--warmup-patience", str(args.warmup_patience),
@@ -290,6 +316,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "--weight-strategy", str(args.weight_strategy),
             "--seed", str(args.seed),
         ]
+        if args.normalize_illumination:
+            command.append("--normalize-illumination")
         if args.class_weights_path:
             command.extend(["--class-weights-path", str(args.class_weights_path)])
         if args.device:

@@ -257,10 +257,11 @@ Skrypt zapisuje `data/processed/splits_metadata.csv` oraz `data/processed/class_
 
 Punkt wejścia `train.py` trenuje model `timm` (`densenet121`) z ochroną VRAM (`torch.amp.autocast`), ważoną funkcją straty `CrossEntropyLoss(weight=...)` (z `class_weights.json`) oraz logowaniem co epokę przez `CSVLogger`. Po zakończeniu treningu zapisuje model **`models/densenet121.pth`**, log **`metrics_history_fold_{k}.csv`**, macierz pomyłek **`confusion_matrix_fold_{k}.png`** oraz plik Out-Of-Fold **`oof_densenet121_fold_{k}.parquet`** (1024 cechy + prawdopodobieństwa + `image_id`).
 
-#### 1. Rekomendowany trening foldu 0 (ISIC 2024 — `BalancedEpochSampler` + 100% pełnej walidacji):
+#### 1. Rekomendowany trening foldu 0 (ISIC 2024 — `BalancedEpochSampler`, akceleracja `160×160` + szybka walidacja pośrednia + 100% pełny OOF):
 ```bash
 # Świeża podpróbka Benign w każdej epoce (15:1 względem klas mniejszościowych) + 100% klas rzadkich
-# + automatyczne wagi 1/sqrt(N_eff) i label_smoothing=0.0 (bez zniekształcenia gradientów):
+# + automatyczne wagi 1/sqrt(N_eff), label_smoothing=0.0, img-size=160 (natywna rozdzielczość ISIC 2024),
+# szybka walidacja pośrednia (--val-max-majority 10000) oraz 100% pełny eksport OOF po treningu:
 python train.py \
     --fold 0 \
     --metadata-path data/processed/splits_metadata.csv \
@@ -268,8 +269,10 @@ python train.py \
     --output-dir models \
     --max-majority-ratio 15.0 \
     --minority-repeat 2 \
+    --img-size 160 \
+    --val-max-majority 10000 \
     --batch-size 64 \
-    --num-workers 4 \
+    --num-workers 6 \
     --warmup-epochs 3 \
     --finetune-epochs 12
 ```
@@ -350,7 +353,7 @@ Wyniki zapisywane są w tabeli Markdown w `reports/feature_fusion_vs_late_fusion
 
 ### Krok 5: Late Fusion (Stacking) + optymalizacja hiperparametrów Optuna (`late_fusion.py`)
 
-Łączy prawdopodobieństwa OOF z CNN (`prob_*`) z zakodowanymi cechami klinicznymi, porównuje `LogisticRegression`, `SVC` i `RandomForestClassifier` w trzech wariantach (**Tylko obraz**, **Tylko klinika**, **Fuzja**), a następnie optymalizuje najlepszy model za pomocą **Optuny** pod kątem `MCC` lub `f1_macro`:
+Łączy prawdopodobieństwa OOF z CNN (`prob_*`) z przedbiopsyjnymi cechami klinicznymi, 32 cechami morfometrii 3D-TBP (`tbp_lv_*`) oraz bezwyciekowymi cechami wewnątrzpacjenckimi *Ugly Duckling* (`*_pat_z`, `patient_lesion_count`). Porównuje `LogisticRegression`, `SVC`, `RandomForestClassifier` i regularyzowany `HistGradientBoostingClassifier` (GBDT na 100% próbek) w trzech wariantach (**Tylko obraz**, **Tylko klinika** — ściśle bez pochodnych `prob_*`, **Fuzja**), optymalizuje najlepszy model w **Optunie** pod kątem `MCC` lub `f1_macro`, a w raporcie raportuje również oficjalną metrykę Kaggle ISIC 2024 **`pAUC@80%TPR`** oraz ewaluację 6-klasowego podzbioru po biopsji:
 
 ```bash
 python -m src.models.late_fusion \
@@ -360,7 +363,7 @@ python -m src.models.late_fusion \
     --n-trials 30
 ```
 
-Skrypt generuje komplet artefaktów: `models/meta_classifier_best.joblib`, `reports/optuna_history.csv`, `reports/optuna_best_params.json` oraz tabelę `reports/fusion_comparison.md`.
+Opcjonalne flagi ablacyjne: `--no-tbp-features`, `--no-ugly-duckling`, `--no-gbdt`. Skrypt generuje komplet artefaktów: `models/meta_classifier_best.joblib`, `reports/optuna_history.csv`, `reports/optuna_best_params.json` oraz tabelę `reports/fusion_comparison.md`.
 
 ### Krok 6: Analiza SHAP meta-klasyfikatora (`shap_analysis.py`)
 
@@ -370,10 +373,11 @@ Skrypt oblicza wieloklasowe wartości SHAP na **niezależnym zbiorze testowym** 
 python -m src.models.shap_analysis \
     --model-path models/meta_classifier_best.joblib \
     --test-path models/oof_densenet121_fold_0.parquet \
-    --metadata-path data/processed/splits_metadata.csv
+    --metadata-path data/processed/splits_metadata.csv \
+    --max-shap-samples 5000
 ```
 
-Skrypt domyślnie używa pozostałych plików `oof_<architektura>_fold_*.parquet` jako treningu i ponownie dopasowuje pipeline z hiperparametrami `reports/optuna_best_params.json`, pozostawiając wskazany fold poza treningiem. Do wykrycia wycieku pacjentów i poprawnego mapowania metadanych wymagany jest `data/processed/splits_metadata.csv` wygenerowany przez `prepare_splits.py`. Skrypt nie używa syntetycznych metadanych. Dla Random Forest stosowany jest `shap.TreeExplainer`; inne estymatory wymagają danych tła przez `--background-path` i używają `shap.Explainer`. Wyniki trafiają do `figures/xai/` i `reports/shap_interpretation.md`. W taksonomii ISIC 2024 (`iddx_2`) klasa `Malignant adnexal epithelial proliferations - Follicular` odpowiada w 100% (163/163) rakowi podstawnokomórkowemu (BCC), dlatego jest używana dla wykresu `shap_summary_bcc.png`.
+Skrypt domyślnie używa pozostałych plików `oof_<architektura>_fold_*.parquet` jako treningu i ponownie dopasowuje pipeline z hiperparametrami `reports/optuna_best_params.json`, pozostawiając wskazany fold poza treningiem. Do wykrycia wycieku pacjentów, poprawnego mapowania metadanych i rekonstrukcji cech *Ugly Duckling* wymagany jest `data/processed/splits_metadata.csv` wygenerowany przez `prepare_splits.py`. Dla `RandomForestClassifier` i `HistGradientBoostingClassifier` stosowany jest szybki `shap.TreeExplainer` (odpowiednio w przestrzeni prawdopodobieństw oraz log-odds); inne estymatory wymagają danych tła przez `--background-path` i używają `shap.Explainer`. Flaga `--max-shap-samples` (np. `5000`) zachowuje 100% wszystkich klas rzadkich oraz przypadków skorygowanych przez fuzję i stratyfikowanie podpróbkuje wyłącznie klasę dominującą (~12× szybciej). Wyniki trafiają do `figures/xai/` i `reports/shap_interpretation.md`. W taksonomii ISIC 2024 (`iddx_2`) klasa `Malignant adnexal epithelial proliferations - Follicular` odpowiada w 100% (163/163) rakowi podstawnokomórkowemu (BCC), dlatego jest używana dla wykresu `shap_summary_bcc.png`.
 
 ### Krok 7: Challenger EfficientNet-B4 (`efficientnet_b4.py`)
 
@@ -390,7 +394,7 @@ for fold in 0 1 2 3 4; do
 done
 ```
 
-Następnie uruchom kompletny eksperyment EfficientNet-B4. Domyślna mikropartia to 8, a osiem kroków akumulacji daje efektywny rozmiar batcha 64 bez konieczności trzymania go jednocześnie w VRAM:
+Następnie uruchom kompletny eksperyment EfficientNet-B4. Na Apple Silicon (`mps`) skrypt automatycznie dobiera `--batch-size 64 --gradient-accumulation-steps 1` (pełna utylizacja Unified Memory bez narzutu akumulacji), a na GPU `cuda` domyślnie używa mikropartii `8` z `8` krokami akumulacji (efektywny batch `64`):
 
 ```bash
 python -m src.models.efficientnet_b4 \
@@ -398,8 +402,8 @@ python -m src.models.efficientnet_b4 \
     --images-dir data/raw/ISIC_2024_Training_Input \
     --densenet-output-dir models \
     --output-dir models/efficientnet_b4 \
-    --batch-size 8 \
-    --gradient-accumulation-steps 8
+    --img-size 160 \
+    --val-max-majority 10000
 ```
 
 Skrypt trenuje EfficientNet-B4 dla foldów 0–4, zapisuje checkpointy, logi CSV, predykcje JSON i embeddingi/prawdopodobieństwa OOF. Łączy OOF i uruchamia istniejący pipeline Late Fusion/Optuna na predykcjach EfficientNet. Wymaga pięciu predykcji DenseNet i wspólnych foldów, a nie uruchamia treningu podczas testów. Wyniki porównawcze zapisuje w `reports/architecture_comparison.csv` i `reports/architecture_comparison.md`; checkpointy i logi EfficientNet trafiają pod `models/efficientnet_b4/fold_{k}/`.
@@ -420,7 +424,9 @@ Skrypt trenuje EfficientNet-B4 dla foldów 0–4, zapisuje checkpointy, logi CSV
 | `--masks-dir` | `str` | `None` | Katalog masek wymagany do wariantu klasyfikacji po segmentacji |
 | `--apply-mask` | `flag` | `False` | Zeruje piksele poza maską; używany z `--masks-dir` |
 | `--output-dir` | `str` | `models` | Katalog zapisu `densenet121.pth`, logów CSV, OOF `.parquet` i JSON |
-| `--img-size` | `int` | `256` | Rozmiar boku obrazu (dopełniany do wielokrotności 16) |
+| `--img-size` | `int` | `160` | Rozmiar boku obrazu (dopełniany do wielokrotności 16; dopasowany do natywnej rozdzielczości kafelków ISIC 2024) |
+| `--val-max-majority` | `int` | `10000` | Limit próbek klasy dominującej w szybkiej walidacji pośredniej (`<=0` = 100%); finałowy OOF zawsze obejmuje 100% foldu |
+| `--normalize-illumination` | `flag` | `False` | Włącza opcjonalną normalizację RGB przez jasność (domyślnie wyłączona, aby zachować ciemność/pigmentację czerniaka) |
 | `--batch-size` | `int` | `64` | Wielkość partii danych |
 | `--gradient-accumulation-steps` | `int` | `1` | Liczba batchy akumulowanych przed krokiem optymalizatora |
 | `--num-workers` | `int` | `2` | Liczba procesów ładujących DataLoader |
