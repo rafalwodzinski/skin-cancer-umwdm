@@ -9,8 +9,12 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from src.models.densenet import extract_embeddings_and_logits, get_embedding_dim, get_model
-from src.models.efficientnet_b4 import build_architecture_comparison
-from src.models.extract_features import build_oof_dataframe, combine_oof_parquet_folds
+from src.models.efficientnet_b4 import build_architecture_comparison, parse_args as parse_effnet_args
+from src.models.extract_features import (
+    build_oof_dataframe,
+    combine_oof_parquet_folds,
+    parse_args as parse_extract_args,
+)
 from src.models.trainer import Trainer
 
 
@@ -22,6 +26,8 @@ def test_efficientnet_b4_forward_and_finetuning_stages():
     )
     model.eval()
     assert get_embedding_dim(model) == model.num_features
+    # Brak podwójnego dropoutu na głowicy EfficientNet-B4 (drop_rate=0 w timm, Dropout(0.5) w classifier)
+    assert model.drop_rate == 0.0
 
     with torch.no_grad():
         embeddings, logits = extract_embeddings_and_logits(model, torch.randn(1, 3, 64, 64))
@@ -155,3 +161,17 @@ def test_architecture_comparison_writes_csv_and_markdown(tmp_path):
     ]
     assert {"mcc", "roc_auc_ovr", "sensitivity_MEL"}.issubset(comparison.columns)
     assert "Porównanie DenseNet-121 i EfficientNet-B4" in markdown_path.read_text(encoding="utf-8")
+
+
+def test_efficientnet_and_extract_features_cli_flags():
+    eff_args = parse_effnet_args([])
+    assert eff_args.max_majority_ratio == 15.0
+    assert eff_args.minority_repeat == 2
+    assert eff_args.warmup_epochs == 3
+    assert eff_args.finetune_epochs == 12
+    assert eff_args.warmup_patience == 2
+    assert eff_args.finetune_patience == 4
+
+    ext_args = parse_extract_args(["--architecture", "efficientnet_b4", "--fold", "2"])
+    assert ext_args.architecture == "efficientnet_b4"
+    assert ext_args.fold == 2

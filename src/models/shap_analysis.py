@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import joblib
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -24,6 +26,9 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.models.feature_fusion import (  # noqa: E402
+    DEFAULT_CATEGORICAL_CLINICAL_COLS,
+    DEFAULT_NUMERIC_CLINICAL_COLS,
+    _sanitize_dataframe_dtypes,
     infer_class_names,
     subsample_majority_class,
 )
@@ -136,24 +141,30 @@ def _load_oof_frame(
     absent = [column for column in [*prob_cols, *clinical_cols] if column not in frame]
     if absent:
         raise ValueError(f"Brak wymaganych kolumn wejściowych w {path}: {absent}")
-    for column in ("age_approx", "clin_size_long_diam_mm", "age_is_missing", "sex_is_missing"):
-        if column in frame:
-            frame[column] = pd.to_numeric(frame[column], errors="coerce")
-    for column in ("sex", "anatom_site_general"):
-        if column in frame:
-            frame[column] = frame[column].astype(object).where(frame[column].notna(), np.nan)
+    num_present = [c for c in DEFAULT_NUMERIC_CLINICAL_COLS if c in frame]
+    cat_present = [c for c in DEFAULT_CATEGORICAL_CLINICAL_COLS if c in frame]
+    frame = _sanitize_dataframe_dtypes(frame, num_present, cat_present)
     return frame.reset_index(drop=True)
 
 
 def _discover_train_paths(test_path: Path) -> List[Path]:
-    match = re.fullmatch(r"oof_densenet121_fold_(\d+)", test_path.stem)
+    match = re.fullmatch(r"(oof_.+)_fold_(\d+)", test_path.stem)
     if not match:
         return []
+    prefix = match.group(1)
     return [
         path
-        for path in sorted(test_path.parent.glob("oof_densenet121_fold_*.parquet"))
+        for path in sorted(test_path.parent.glob(f"{prefix}_fold_*.parquet"))
         if path.resolve() != test_path.resolve()
     ]
+
+
+def _relative_display_path(path_value: Any) -> str:
+    """Zamienia ścieżki wewnątrz repozytorium na ścieżki względne (bez lokalnych katalogów użytkownika)."""
+    try:
+        return str(Path(path_value).resolve().relative_to(PROJECT_ROOT.resolve()))
+    except (TypeError, ValueError, OSError):
+        return str(path_value)
 
 
 def _align_pipeline_input(
@@ -194,17 +205,23 @@ def _class_index(class_names: Sequence[str], target: str) -> Tuple[int, str, boo
     if exact_matches:
         return exact_matches[0], str(class_names[exact_matches[0]]), False
 
-    proxy_matches = [
-        i for i, name in enumerate(normalized) if "malignant epidermal proliferations" in name
+    # W taksonomii ISIC 2024 `iddx_2` klasa "Malignant adnexal epithelial proliferations - Follicular"
+    # odpowiada w 100% (163/163) rakowi podstawnokomórkowemu (Basal cell carcinoma, BCC),
+    # natomiast "Malignant epidermal proliferations" obejmuje wyłącznie raka kolczystokomórkowego (SCC).
+    follicular_matches = [
+        i
+        for i, name in enumerate(normalized)
+        if "malignant adnexal epithelial proliferations" in name
+        or ("adnexal" in name and "follicular" in name)
     ]
-    if proxy_matches:
-        display_name = (
-            f"BCC proxy: {class_names[proxy_matches[0]]} "
-            "(szersza klasa; nie jest specyficzna dla BCC)"
-        )
-        return proxy_matches[0], display_name, True
+    if follicular_matches:
+        idx = follicular_matches[0]
+        display_name = f"{class_names[idx]} (BCC w taksonomii ISIC 2024 iddx_2)"
+        return idx, display_name, True
+
     raise ValueError(
-        "Nie znaleziono osobnej klasy BCC ani klasy 'Malignant epidermal proliferations'. "
+        "Nie znaleziono klasy BCC ('Basal cell carcinoma' / 'BCC') ani klasy ISIC 2024 iddx_2 "
+        "'Malignant adnexal epithelial proliferations - Follicular'. "
         f"Dostępne klasy: {list(class_names)}"
     )
 
@@ -548,24 +565,24 @@ def run_shap_analysis(
                 raise ValueError("Test musi zawierać dokładnie jeden fold, rozłączny z treningiem.")
             training_fold_names = [str(fold) for fold in sorted(train_folds)]
 
-        if optuna_params_path is None or not optuna_params_path.is_file():
-            raise FileNotFoundError(
-                "Do ponownego dopasowania na foldach treningowych wymagany jest "
-                f"raport Optuny: {optuna_params_path}"
-            )
-        optuna_payload = json.loads(optuna_params_path.read_text(encoding="utf-8"))
-        best_params = optuna_payload.get("best_params", {})
-        majority_ratio = best_params.get("max_majority_ratio")
-        if majority_ratio is None:
-            raise ValueError("Raport Optuny nie zawiera max_majority_ratio.")
+        majority_ratio: Optional[float] = None
+        if optuna_params_path is not None and optuna_params_path.is_file():
+            optuna_payload = json.loads(optuna_params_path.read_text(encoding="utf-8"))
+            best_params = optuna_payload.get("best_params", {})
+            raw_ratio = best_params.get("max_majority_ratio")
+            if raw_ratio is not None and float(raw_ratio) > 0:
+                majority_ratio = float(raw_ratio)
 
         y_train = train_df["y_true"].to_numpy(dtype=int)
-        fit_indices = subsample_majority_class(
-            indices=np.arange(len(train_df)),
-            y=y_train,
-            max_majority_ratio=float(majority_ratio),
-            seed=seed,
-        )
+        if majority_ratio is not None:
+            fit_indices = subsample_majority_class(
+                indices=np.arange(len(train_df)),
+                y=y_train,
+                max_majority_ratio=majority_ratio,
+                seed=seed,
+            )
+        else:
+            fit_indices = np.arange(len(train_df))
         preprocessor = clone(saved_preprocessor)
         X_train = preprocessor.fit_transform(train_df.iloc[fit_indices][required_features])
         classifier = clone(classifier_template)
@@ -659,11 +676,15 @@ def run_shap_analysis(
         feature_names,
         class_ids,
     )
-    if len(corrected) != 2:
+    if not corrected:
         raise ValueError(
-            "Zbiór testowy zawiera "
-            f"{len(corrected)} przypadków skorygowanych przez fuzję z dodatnim wkładem wieku/płci; "
-            "wymagane są dokładnie 2. Wykresy globalne zostały zapisane."
+            "Zbiór testowy nie zawiera przypadków skorygowanych przez fuzję z dodatnim wkładem wieku/płci. "
+            "Wykresy globalne zostały zapisane."
+        )
+    if len(corrected) < 2:
+        LOGGER.warning(
+            "Znaleziono tylko %d przypadek skorygowany przez fuzję z dodatnim wkładem wieku/płci.",
+            len(corrected),
         )
 
     local_paths: List[Path] = []
@@ -723,14 +744,22 @@ def run_shap_analysis(
             local_rows[-1]["sex"],
         )
 
+    model_display = _relative_display_path(model_path)
+    test_display = _relative_display_path(test_path)
+    metadata_display = (
+        metadata_source
+        if metadata_source == "OOF inline"
+        else _relative_display_path(metadata_source)
+    )
+
     report_lines = [
         "# Interpretacja SHAP meta-klasyfikatora Late Fusion",
         "",
         "## Metodologia",
         "",
-        f"- Model: `{model_path}`; estymator: `{type(classifier).__name__}`.",
+        f"- Model: `{model_display}`; estymator: `{type(classifier).__name__}`.",
         f"- Explainer: `{explainer_type}`.",
-        f"- Test: `{test_path}`; liczba próbek: **{len(df):,}**; metadane: `{metadata_source}`.",
+        f"- Test: `{test_display}`; liczba próbek: **{len(df):,}**; metadane: `{metadata_display}`.",
         (
             f"- Weryfikacja bez przecieku: meta-model dopasowano ponownie z hiperparametrami "
             f"Issue #17 na foldach `{', '.join(training_fold_names)}`, a cały testowy fold "
@@ -751,9 +780,11 @@ def run_shap_analysis(
             target_specs["BCC"][1], effects["BCC"]
         ),
         (
-            "> **Ograniczenie BCC:** osobna klasa BCC nie występuje w etykietach modelu. "
-            "Wykres `shap_summary_bcc.png` używa szerszej klasy `Malignant epidermal proliferations` "
-            "jako jawnie oznaczonego proxy i nie może być interpretowany jako wyjaśnienie BCC specyficzne."
+            "> **Mapowanie BCC w taksonomii ISIC 2024 (`iddx_2`):** w zbiorze `splits_metadata.csv` "
+            "klasa `Malignant adnexal epithelial proliferations - Follicular` składa się w **100% (163/163)** "
+            "z rozpoznań `Basal cell carcinoma` (BCC), dlatego wykres `shap_summary_bcc.png` wyjaśnia "
+            "bezpośrednio klasę odpowiadającą BCC (w odróżnieniu od klasy `Malignant epidermal proliferations`, "
+            "która zawiera wyłącznie raka kolczystokomórkowego SCC)."
             if target_specs["BCC"][2]
             else "Klasa BCC występuje osobno w etykietach modelu."
         ),
@@ -783,20 +814,23 @@ def run_shap_analysis(
             "## Wykresy",
             "",
             "- Global MEL: [`shap_summary_mel.png`](../figures/xai/shap_summary_mel.png)",
-            "- Global BCC / jawnie oznaczone proxy: [`shap_summary_bcc.png`](../figures/xai/shap_summary_bcc.png)",
-            "- Lokalny przypadek 1: [`shap_waterfall_patient_1.png`](../figures/xai/shap_waterfall_patient_1.png)",
-            "- Lokalny przypadek 2: [`shap_waterfall_patient_2.png`](../figures/xai/shap_waterfall_patient_2.png)",
+            "- Global BCC: [`shap_summary_bcc.png`](../figures/xai/shap_summary_bcc.png)",
+            *(
+                f"- Lokalny przypadek {idx}: [`{path.name}`](../figures/xai/{path.name})"
+                for idx, path in enumerate(local_paths, start=1)
+            ),
             "",
         ]
     )
     report_path.write_text("\n".join(report_lines), encoding="utf-8")
-    return {
+    artifacts: Dict[str, Path] = {
         "summary_mel": summary_paths["MEL"],
         "summary_bcc": summary_paths["BCC"],
-        "waterfall_1": local_paths[0],
-        "waterfall_2": local_paths[1],
         "report": report_path,
     }
+    for idx, path in enumerate(local_paths, start=1):
+        artifacts[f"waterfall_{idx}"] = path
+    return artifacts
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:

@@ -193,3 +193,56 @@ def test_comparison_csv_has_per_fold_and_aggregate_metrics(tmp_path):
     assert result["fold"].tolist() == [0, "mean", "std"]
     assert "delta_mcc" in result.columns
     assert result.loc[0, "delta_f1_macro"] == 0.0
+
+
+def test_comparison_table_supports_flat_baseline_dir_and_mask_resume(tmp_path):
+    """Sprawdza odczyt płaskiego katalogu baseline (np. models/) i wznawianie masek."""
+    flat_baseline_dir = tmp_path / "models_flat"
+    masked_fold_dir = tmp_path / "masked" / "fold_0"
+    flat_baseline_dir.mkdir(parents=True)
+    masked_fold_dir.mkdir(parents=True)
+
+    payload = {
+        "class_names": ["Benign", "MEL"],
+        "y_true": [0, 1, 0, 1],
+        "y_prob": [[0.8, 0.2], [0.2, 0.8], [0.7, 0.3], [0.4, 0.6]],
+    }
+    (flat_baseline_dir / "DenseNet-121_predykcje_fold_0.json").write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
+    (masked_fold_dir / "DenseNet-121_predykcje_fold_0.json").write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
+
+    csv_path = tmp_path / "reports" / "comparison_flat.csv"
+    result = build_comparison_table(
+        baseline_dir=flat_baseline_dir,
+        masked_dir=tmp_path / "masked",
+        folds=[0],
+        output_path=csv_path,
+    )
+    assert csv_path.is_file()
+    assert result.loc[0, "delta_mcc"] == 0.0
+
+    # Test wznawiania masek (istniejąca maska nie jest nadpisywana bez overwrite=True)
+    images_dir = tmp_path / "images"
+    masks_dir = tmp_path / "masks"
+    images_dir.mkdir()
+    masks_dir.mkdir()
+    Image.fromarray(np.full((32, 32, 3), 100, dtype=np.uint8)).save(images_dir / "ISIC_Z.jpg")
+    existing_mask = np.full((32, 32), 123, dtype=np.uint8)
+    Image.fromarray(existing_mask).save(masks_dir / "ISIC_Z.png")
+
+    saved = generate_masks(
+        metadata=pd.DataFrame([{"isic_id": "ISIC_Z"}]),
+        images_dir=images_dir,
+        masks_dir=masks_dir,
+        model=_CenterLesionModel(),
+        device=torch.device("cpu"),
+        img_size=64,
+        batch_size=1,
+        num_workers=0,
+        overwrite=False,
+    )
+    assert [p.name for p in saved] == ["ISIC_Z.png"]
+    assert int(np.asarray(Image.open(masks_dir / "ISIC_Z.png")).mean()) == 123

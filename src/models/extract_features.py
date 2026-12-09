@@ -38,6 +38,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.data.dataset import ISICDataset, UNET_IMG_SIZE, get_pad_to_16_transforms
 from src.models.densenet import (
     EMBEDDING_DIM,
+    _load_state_dict_safe,
     extract_embeddings_and_logits,
     get_embedding_dim,
     get_model,
@@ -288,14 +289,21 @@ def _infer_class_names(
     return [f"class_{i}" for i in range(n_classes)]
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Ekstrakcja 1024 cech DenseNet-121 i prawdopodobieństw OOF do pliku .parquet."
+        description="Ekstrakcja embeddingów CNN i prawdopodobieństw OOF do pliku .parquet."
+    )
+    parser.add_argument(
+        "--architecture",
+        type=str,
+        default="densenet121",
+        choices=["densenet121", "efficientnet_b4"],
+        help="Architektura modelu timm do ekstrakcji cech (domyślnie: densenet121).",
     )
     parser.add_argument(
         "--mock",
         action="store_true",
-        help="Generuje plik mock .parquet z prawdopodobieństwami i 1024 cechami (bez uruchamiania modelu).",
+        help="Generuje plik mock .parquet z prawdopodobieństwami i embeddingami (bez uruchamiania modelu).",
     )
     parser.add_argument(
         "--mock-samples",
@@ -313,8 +321,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--weights-path",
         type=str,
-        default=str(PROJECT_ROOT / "models" / "densenet121.pth"),
-        help="Ścieżka do wytrenowanych wag modelu (.pth).",
+        default=None,
+        help="Ścieżka do wytrenowanych wag modelu (.pth). Domyślnie models/<architecture>.pth.",
     )
     parser.add_argument(
         "--metadata-path",
@@ -376,18 +384,18 @@ def parse_args() -> argparse.Namespace:
         default=42,
         help="Ziarno losowości dla trybu --mock.",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> None:
-    args = parse_args()
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    args = parse_args(argv)
 
     if args.mock:
         class_names = tuple(args.class_names) if args.class_names else DEFAULT_ISIC2024_CLASSES
         out_path = (
             Path(args.output_path)
             if args.output_path
-            else PROJECT_ROOT / "models" / "oof_densenet121_mock.parquet"
+            else PROJECT_ROOT / "models" / f"oof_{args.architecture}_mock.parquet"
         )
         saved = generate_mock_oof_parquet(
             output_path=out_path,
@@ -413,12 +421,19 @@ def main() -> None:
         else _infer_class_names(df, class_weights_path=args.class_weights_path)
     )
     num_classes = len(class_names)
+    weights_path = (
+        Path(args.weights_path)
+        if args.weights_path
+        else PROJECT_ROOT / "models" / f"{args.architecture}.pth"
+    )
 
-    model = get_model(num_classes=num_classes, device=device, pretrained=False)
-    try:
-        state_dict = torch.load(args.weights_path, map_location=device, weights_only=True)
-    except TypeError:
-        state_dict = torch.load(args.weights_path, map_location=device)
+    model = get_model(
+        num_classes=num_classes,
+        device=device,
+        pretrained=False,
+        model_name=args.architecture,
+    )
+    state_dict = _load_state_dict_safe(weights_path, map_location=device)
     model.load_state_dict(state_dict)
 
     transform = get_pad_to_16_transforms(max_size=args.img_size, pad_to_square=True)
@@ -434,7 +449,7 @@ def main() -> None:
     out_path = (
         Path(args.output_path)
         if args.output_path
-        else PROJECT_ROOT / "models" / f"oof_densenet121_fold_{args.fold}.parquet"
+        else PROJECT_ROOT / "models" / f"oof_{args.architecture}_fold_{args.fold}.parquet"
     )
     saved = extract_and_save_oof_parquet(
         model=model,
@@ -446,7 +461,8 @@ def main() -> None:
         fold_idx=args.fold,
         use_amp=(device.type == "cuda"),
     )
-    print(f"[SUCCESS] Zapisano cechy 1024-d i prawdopodobieństwa OOF do: {saved}")
+    emb_dim = get_embedding_dim(model)
+    print(f"[SUCCESS] Zapisano cechy {emb_dim}-d ({args.architecture}) i prawdopodobieństwa OOF do: {saved}")
 
 
 if __name__ == "__main__":

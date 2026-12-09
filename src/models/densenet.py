@@ -56,12 +56,18 @@ def get_model(
     """
     use_pretrained = _resolve_pretrained_flag(weights=weights, pretrained=pretrained)
 
+    # W DenseNet `drop_rate` dotyczy bloków wewnętrznych; w architekturach typu EfficientNet
+    # `timm` stosuje `drop_rate` tuż przed `classifier`, co dublowałoby `nn.Dropout(dropout_p)`.
+    effective_drop_rate = (
+        drop_rate if ("densenet" in model_name.lower() or dropout_p <= 0.0) else 0.0
+    )
+
     # Usuwamy oryginalną głowicę; wymiar nowej odczytujemy z modelu timm.
     model = timm.create_model(
         model_name,
         pretrained=use_pretrained,
         num_classes=0,
-        drop_rate=drop_rate,
+        drop_rate=effective_drop_rate,
     )
 
     in_features = int(getattr(model, "num_features", EMBEDDING_DIM))

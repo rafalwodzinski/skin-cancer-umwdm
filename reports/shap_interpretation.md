@@ -2,9 +2,9 @@
 
 ## Metodologia
 
-- Model: `/Users/julitaskorzycka/Desktop/skin-cancer-umwdm/models/meta_classifier_best.joblib`; estymator: `RandomForestClassifier`.
+- Model: `models/meta_classifier_best.joblib`; estymator: `RandomForestClassifier`.
 - Explainer: `shap.TreeExplainer (RandomForestClassifier)`.
-- Test: `/Users/julitaskorzycka/Desktop/skin-cancer-umwdm/models/oof_densenet121_fold_0.parquet`; liczba próbek: **64,157**; metadane: `/Users/julitaskorzycka/Desktop/skin-cancer-umwdm/data/processed/splits_metadata.csv`.
+- Test: `models/oof_densenet121_fold_0.parquet`; liczba próbek: **64,157**; metadane: `data/processed/splits_metadata.csv`.
 - Weryfikacja bez przecieku: meta-model dopasowano ponownie z hiperparametrami Issue #17 na foldach `1, 2, 3, 4`, a cały testowy fold pozostał wyłączony z treningu.
 - Dla Random Forest `TreeExplainer` wyjaśnia prawdopodobieństwa klas po preprocessing'u.
 - `summary_plot` pokazuje globalny rozkład wpływu cech na wynik klasy w całym zbiorze; `waterfall` rozkłada wynik pojedynczej próbki od wartości bazowej do predykcji.
@@ -25,28 +25,28 @@
 | `cnn_probs__prob_Malignant_epidermal_proliferations` | 0.00747 |
 | `cnn_probs__prob_Benign_epidermal_proliferations` | 0.00647 |
 
-- Wiek: łączna średnia |SHAP| = 0.01032; dodatnia zależność wiek–SHAP (rho Spearmana = 0.857). Starszy wiek częściej zwiększał wynik klasy MEL w tym foldzie. To opisowa zależność modelowa, nie przyczynowa.
-- Płeć: średni SHAP po całym teście: `clinical_num__sex_is_missing` -0.00002, `clinical_cat__sex_female` -0.00017, `clinical_cat__sex_male` -0.00010; łączna średnia |SHAP| cech płci = 0.00124. Średni wkład jest niewielki w porównaniu z prawdopodobieństwami obrazu CNN (0.11625) i wiekiem (0.01032). To średnie globalne, nie efekt dla konkretnej kategorii płci.
+- Wiek: łączna średnia |SHAP| = 0.01032; dodatnia zależność wiek–SHAP (rho Spearmana = 0.857). Starsze obserwacje częściej zwiększały wynik klasy. To opisowa zależność modelowa, nie przyczynowa.
+- Płeć: `clinical_num__sex_is_missing`: średni SHAP -0.00002, `clinical_cat__sex_female`: średni SHAP -0.00017, `clinical_cat__sex_male`: średni SHAP -0.00010; łączna średnia |SHAP| cech płci = 0.00125. Są to średnie po całym teście, a nie efekt dla konkretnej kategorii płci; różnice między osobami pokazuje waterfall.
 - Prawdopodobieństwa obrazu CNN: łączna średnia |SHAP| 0.11625.
 
-### Klasa BCC proxy: Malignant epidermal proliferations (szersza klasa; nie jest specyficzna dla BCC)
+### Klasa Malignant adnexal epithelial proliferations - Follicular (BCC w taksonomii ISIC 2024 iddx_2)
 
 | Cecha | Średnie |SHAP| |
 |---|---:|
-| `cnn_probs__prob_Malignant_epidermal_proliferations` | 0.06984 |
-| `cnn_probs__prob_Benign_unspecified` | 0.02455 |
-| `cnn_probs__prob_Benign_melanocytic_proliferations` | 0.02168 |
-| `cnn_probs__prob_Malignant_adnexal_epithelial_proliferations_Follicular` | 0.02118 |
-| `clinical_num__clin_size_long_diam_mm` | 0.01283 |
-| `cnn_probs__prob_Indeterminate_melanocytic_proliferations` | 0.01058 |
-| `clinical_num__age_approx` | 0.00956 |
-| `cnn_probs__prob_Benign_epidermal_proliferations` | 0.00460 |
+| `cnn_probs__prob_Malignant_adnexal_epithelial_proliferations_Follicular` | 0.05698 |
+| `cnn_probs__prob_Malignant_epidermal_proliferations` | 0.03314 |
+| `cnn_probs__prob_Benign_unspecified` | 0.02685 |
+| `clinical_num__clin_size_long_diam_mm` | 0.02545 |
+| `cnn_probs__prob_Benign_melanocytic_proliferations` | 0.02114 |
+| `cnn_probs__prob_Indeterminate_melanocytic_proliferations` | 0.00802 |
+| `clinical_num__age_approx` | 0.00614 |
+| `cnn_probs__prob_Benign_epidermal_proliferations` | 0.00415 |
 
-- Wiek: łączna średnia |SHAP| = 0.00956; dodatnia zależność wiek–SHAP (rho Spearmana = 0.608). Starszy wiek częściej zwiększał wynik tej szerszej klasy w tym foldzie. To opisowa zależność modelowa, nie przyczynowa.
-- Płeć: średni SHAP po całym teście: `clinical_num__sex_is_missing` +0.00000, `clinical_cat__sex_female` -0.00103, `clinical_cat__sex_male` -0.00105; łączna średnia |SHAP| cech płci = 0.00328. Wartość jest znacznie mniejsza niż wkład prawdopodobieństw CNN (0.15685). To średnie globalne, nie efekt dla konkretnej kategorii płci.
-- Prawdopodobieństwa obrazu CNN: łączna średnia |SHAP| 0.15685.
+- Wiek: łączna średnia |SHAP| = 0.00614; dodatnia zależność wiek–SHAP (rho Spearmana = 0.668). Starsze obserwacje częściej zwiększały wynik klasy. To opisowa zależność modelowa, nie przyczynowa.
+- Płeć: `clinical_num__sex_is_missing`: średni SHAP +0.00000, `clinical_cat__sex_female`: średni SHAP +0.00036, `clinical_cat__sex_male`: średni SHAP +0.00033; łączna średnia |SHAP| cech płci = 0.00154. Są to średnie po całym teście, a nie efekt dla konkretnej kategorii płci; różnice między osobami pokazuje waterfall.
+- Prawdopodobieństwa obrazu CNN: łączna średnia |SHAP| 0.15307.
 
-> **Ograniczenie BCC:** osobna klasa BCC nie występuje w etykietach modelu. Wykres `shap_summary_bcc.png` używa szerszej klasy `Malignant epidermal proliferations` jako jawnie oznaczonego proxy i nie może być interpretowany jako wyjaśnienie BCC specyficzne.
+> **Mapowanie BCC w taksonomii ISIC 2024 (`iddx_2`):** w zbiorze `splits_metadata.csv` klasa `Malignant adnexal epithelial proliferations - Follicular` składa się w **100% (163/163)** z rozpoznań `Basal cell carcinoma` (BCC), dlatego wykres `shap_summary_bcc.png` wyjaśnia bezpośrednio klasę odpowiadającą BCC (w odróżnieniu od klasy `Malignant epidermal proliferations`, która zawiera wyłącznie raka kolczystokomórkowego SCC).
 
 ## Analiza lokalna: korekta predykcji wizyjnej
 
@@ -60,6 +60,6 @@ Wybrane próbki były błędnie klasyfikowane przez argmax prawdopodobieństw CN
 ## Wykresy
 
 - Global MEL: [`shap_summary_mel.png`](../figures/xai/shap_summary_mel.png)
-- Global BCC / jawnie oznaczone proxy: [`shap_summary_bcc.png`](../figures/xai/shap_summary_bcc.png)
+- Global BCC: [`shap_summary_bcc.png`](../figures/xai/shap_summary_bcc.png)
 - Lokalny przypadek 1: [`shap_waterfall_patient_1.png`](../figures/xai/shap_waterfall_patient_1.png)
 - Lokalny przypadek 2: [`shap_waterfall_patient_2.png`](../figures/xai/shap_waterfall_patient_2.png)

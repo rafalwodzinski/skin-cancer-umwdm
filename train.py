@@ -207,6 +207,8 @@ def build_dataloaders_for_fold(
             processed_dir=str(images_dir),
             batch_size=batch_size,
             num_workers=num_workers,
+            masks_dir=str(masks_dir) if masks_dir is not None else None,
+            apply_mask=apply_mask,
         )
         val_df = df[(df["typ_puli"] == "trening") & (df["nr_podzbioru"] == fold_idx)].reset_index(drop=True)
         return train_loader, val_loader, train_df, val_df, None
