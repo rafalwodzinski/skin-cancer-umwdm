@@ -1,0 +1,830 @@
+#!/usr/bin/env python3
+"""
+Moduł wnioskowania pojedynczej próbki (Single-Sample Inference) dla panelu
+diagnostycznego Gradio.
+
+Łączy w jeden deterministyczny, bezpieczny wielowątkowo potok:
+1. Walidację i preprocessing obrazu zgodny z treningiem ISIC 2024 (`PadIfNeeded` do wielokrotności 16),
+2. Ekstrakcję prawdopodobieństw z sieci CNN (`DenseNet-121` lub `EfficientNet-B4`),
+3. Predykcję multimodalną Late Fusion dopasowaną do wybranej architektury CNN
+   (`meta_classifier_best.joblib` dla DenseNet-121 lub dedykowany artefakt dla EfficientNet-B4),
+   łączącą prawdopodobieństwa CNN z metadanymi klinicznymi pacjenta (wiek, płeć, średnica zmiany,
+   lokalizacja anatomiczna, liczba zmian pacjenta),
+4. Generowanie mapy cieplnej Grad-CAM (`pytorch-grad-cam`) pod blokadą wątku (`threading.Lock`).
+
+Gdy lokalne checkpointy `.pth` / `.joblib` nie zostały jeszcze pobrane z Kaggle / HF Hub,
+moduł uruchamia się bezpiecznie w trybie demonstracyjnym (`is_demo_mode=True`), jawnie
+informując użytkownika o braku wytrenowanych artefaktów.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sys
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+import joblib
+import numpy as np
+import pandas as pd
+from PIL import Image
+import torch
+import torch.nn as nn
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.data.dataset import NORM_MEAN, NORM_STD, get_pad_to_16_transforms
+from src.models.densenet import get_model
+from src.models.extract_features import sanitize_class_column_name
+from src.models.gui_gradcam_mocks import (
+    hstack_original_and_cam,
+    load_checkpoint_state,
+    render_gradcam_overlay,
+    unnormalize_rgb_tensor,
+)
+from src.utils.device_check import get_device
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_IMG_SIZE: int = 160
+MIN_IMAGE_DIM: int = 16
+DEFAULT_MALIGNANT_THRESHOLD: float = 0.05
+SUPPORTED_ARCHITECTURES: Tuple[str, ...] = ("densenet121", "efficientnet_b4")
+
+DEFAULT_ISIC2024_IDDX2_CLASSES: Tuple[str, ...] = (
+    "Benign (unspecified)",
+    "Benign epidermal proliferations",
+    "Benign melanocytic proliferations",
+    "Indeterminate melanocytic proliferations",
+    "Malignant adnexal epithelial proliferations - Follicular",
+    "Malignant epidermal proliferations",
+    "Malignant melanocytic proliferations (Melanoma)",
+)
+
+ANATOM_SITE_OPTIONS: Tuple[str, ...] = (
+    "anterior torso",
+    "posterior torso",
+    "lower extremity",
+    "upper extremity",
+    "head/neck",
+    "palms/soles",
+    "oral/genital",
+    "unknown",
+)
+
+SEX_OPTIONS: Tuple[str, ...] = ("female", "male", "unknown")
+
+MALIGNANT_KEYWORDS: Tuple[str, ...] = (
+    "malignant",
+    "melanoma",
+    "basal cell",
+    "squamous",
+)
+
+CLINICAL_DISPLAY_LABELS: Dict[str, str] = {
+    "Benign (unspecified)": "Zmiana łagodna (nieokreślona)",
+    "Benign epidermal proliferations": "Łagodny rozrost naskórkowy",
+    "Benign melanocytic proliferations": "Znamię barwnikowe łagodne (NV)",
+    "Indeterminate melanocytic proliferations": "Zmiana melanocytowa nieokreślona",
+    "Malignant adnexal epithelial proliferations - Follicular": "Rak podstawnokomórkowy (BCC)",
+    "Malignant epidermal proliferations": "Rak kolczystokomórkowy (SCC)",
+    "Malignant melanocytic proliferations (Melanoma)": "Czerniak złośliwy (MEL)",
+}
+
+SEX_DISPLAY_PL: Dict[str, str] = {
+    "female": "kobieta",
+    "male": "mężczyzna",
+}
+
+SITE_DISPLAY_PL: Dict[str, str] = {
+    "anterior torso": "klatka piersiowa / brzuch",
+    "posterior torso": "plecy",
+    "lower extremity": "kończyna dolna",
+    "upper extremity": "kończyna górna",
+    "head/neck": "głowa / szyja",
+    "palms/soles": "dłonie / podeszwy stóp",
+    "oral/genital": "okolica ust / narządów płciowych",
+}
+
+
+@dataclass
+class ClinicalMetadata:
+    """Przedbiopsyjne metadane kliniczne pacjenta przekazywane z formularza GUI."""
+
+    age_approx: Optional[float] = 55.0
+    clin_size_long_diam_mm: float = 5.0
+    sex: str = "female"
+    anatom_site_general: str = "posterior torso"
+    patient_lesion_count: int = 1
+    age_is_missing: bool = False
+    sex_is_missing: bool = False
+
+    def normalized_sex(self) -> Optional[str]:
+        cleaned = str(self.sex or "").strip().lower()
+        if self.sex_is_missing or cleaned in {"", "unknown", "nieznana", "brak", "none"}:
+            return None
+        return cleaned
+
+    def normalized_site(self) -> Optional[str]:
+        cleaned = str(self.anatom_site_general or "").strip().lower()
+        if cleaned in {"", "unknown", "nieznana", "brak", "none"}:
+            return None
+        return cleaned
+
+    def normalized_age(self) -> Optional[float]:
+        if self.age_is_missing or self.age_approx is None:
+            return None
+        return float(np.clip(float(self.age_approx), 0.0, 110.0))
+
+    def normalized_diameter(self) -> float:
+        return float(np.clip(float(self.clin_size_long_diam_mm), 0.1, 100.0))
+
+
+@dataclass
+class CalibrationConfig:
+    """Parametry kalibracji progu klasy dominującej i ryzyka złośliwości z Optuny."""
+
+    majority_prior_scale: float = 1.0
+    majority_class_idx: int = 0
+    malignant_threshold: float = DEFAULT_MALIGNANT_THRESHOLD
+
+
+@dataclass
+class PredictionResult:
+    """Kompletny wynik wnioskowania dla pojedynczego obrazu i metadanych pacjenta."""
+
+    class_names: List[str]
+    display_labels: List[str]
+    cnn_probabilities: Dict[str, float]
+    fusion_probabilities: Dict[str, float]
+    top_class_name: str
+    top_display_label: str
+    top_probability: float
+    malignant_probability: float
+    malignant_raw_probability: float
+    malignant_cnn_probability: float
+    malignant_threshold: float
+    risk_level: str
+    gradcam_overlay: np.ndarray
+    gradcam_side_by_side: np.ndarray
+    gradcam_target_label: str
+    architecture: str
+    used_meta_classifier: bool
+    prior_calibration_applied: bool
+    is_demo_mode: bool
+    prior_adjusted_probabilities: Dict[str, float] = field(default_factory=dict)
+    calibrated_top_class_name: str = ""
+    calibrated_top_display_label: str = ""
+    calibrated_top_score: float = 0.0
+    prior_scale_used: float = 1.0
+    cnn_is_demo: bool = False
+    meta_is_demo: bool = False
+    imputed_tbp_count: int = 0
+    neutral_pat_z_count: int = 0
+    warnings: List[str] = field(default_factory=list)
+
+
+def is_malignant_class(class_name: str) -> bool:
+    """Sprawdza, czy nazwa klasy odpowiada zmianie złośliwej (MEL / BCC / SCC)."""
+    lowered = str(class_name).strip().lower()
+    if any(token in lowered for token in MALIGNANT_KEYWORDS):
+        return True
+    return str(class_name).strip().upper() in {"MEL", "BCC", "SCC"}
+
+
+def format_display_label(class_name: str) -> str:
+    """Zwraca czytelną etykietę kliniczną PL/EN do wyświetlenia w komponencie `gr.Label`."""
+    if class_name in CLINICAL_DISPLAY_LABELS:
+        return CLINICAL_DISPLAY_LABELS[class_name]
+    clean = str(class_name).strip()
+    return clean if len(clean) <= 42 else clean[:41].rstrip() + "…"
+
+
+def load_canonical_class_names(
+    class_weights_path: Optional[Union[str, Path]] = None,
+) -> List[str]:
+    """Odczytuje kanoniczną kolejność klas z `class_weights.json` lub zwraca domyślne 7 klas ISIC 2024."""
+    candidates: List[Path] = []
+    if class_weights_path is not None:
+        candidates.append(Path(class_weights_path))
+    candidates.extend(
+        [
+            PROJECT_ROOT / "data" / "processed" / "class_weights.json",
+            PROJECT_ROOT / "models" / "class_weights.json",
+        ]
+    )
+    for path in candidates:
+        if path.is_file():
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                class_to_idx = payload.get("class_to_idx")
+                if isinstance(class_to_idx, dict) and class_to_idx:
+                    ordered = sorted(class_to_idx.items(), key=lambda kv: int(kv[1]))
+                    return [str(name) for name, _ in ordered]
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+    return list(DEFAULT_ISIC2024_IDDX2_CLASSES)
+
+
+def discover_cnn_weights(
+    architecture: str = "densenet121",
+    models_dir: Union[str, Path] = PROJECT_ROOT / "models",
+    explicit_path: Optional[Union[str, Path]] = None,
+) -> Optional[Path]:
+    """Wyszukuje lokalny checkpoint wag CNN dla wskazanej architektury."""
+    if explicit_path is not None:
+        path = Path(explicit_path)
+        if path.is_file():
+            return path
+
+    base = Path(models_dir)
+    if architecture == "efficientnet_b4":
+        candidates = [
+            base / "efficientnet_b4" / "fold_0" / "EfficientNet-B4_fold0.pth",
+            base / "efficientnet_b4" / "fold_0" / "efficientnet_b4.pth",
+            base / "EfficientNet-B4_fold0.pth",
+            base / "efficientnet_b4.pth",
+        ]
+    else:
+        candidates = [
+            base / "DenseNet-121_fold0.pth",
+            base / "densenet121.pth",
+            base / "fold_0" / "DenseNet-121_fold0.pth",
+            base / "fold_0" / "densenet121.pth",
+        ]
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def discover_meta_classifier(
+    architecture: str = "densenet121",
+    models_dir: Union[str, Path] = PROJECT_ROOT / "models",
+    explicit_path: Optional[Union[str, Path]] = None,
+) -> Optional[Path]:
+    """
+    Wyszukuje zapisany meta-klasyfikator Late Fusion (`.joblib`) dopasowany do
+    konkretnej architektury CNN (bez cichego podstawiania stackera DenseNet-121
+    pod predykcje EfficientNet-B4).
+    """
+    if explicit_path is not None:
+        path = Path(explicit_path)
+        if path.is_file():
+            return path
+
+    base = Path(models_dir)
+    if architecture == "efficientnet_b4":
+        candidates = (
+            base / "efficientnet_b4" / "late_fusion" / "meta_classifier_best.joblib",
+            base / "efficientnet_b4" / "meta_classifier_best.joblib",
+            base / "meta_classifier_efficientnet_b4.joblib",
+        )
+    else:
+        candidates = (
+            base / "meta_classifier_best.joblib",
+            base / "late_fusion_best.joblib",
+        )
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _validate_rgb_dimensions(height: int, width: int) -> None:
+    if height < MIN_IMAGE_DIM or width < MIN_IMAGE_DIM:
+        raise ValueError(
+            f"Obraz jest zbyt mały ({width}x{height} px) — minimalny wymagany rozmiar to "
+            f"{MIN_IMAGE_DIM}x{MIN_IMAGE_DIM} px."
+        )
+
+
+def prepare_rgb_image(image: Union[Image.Image, np.ndarray, str, Path]) -> np.ndarray:
+    """Konwertuje i waliduje wejście obrazu (PIL, numpy lub ścieżka) do tablicy RGB `uint8` `(H, W, 3)`."""
+    if isinstance(image, (str, Path)):
+        with Image.open(image) as pil_img:
+            rgb = np.asarray(pil_img.convert("RGB"), dtype=np.uint8)
+            _validate_rgb_dimensions(rgb.shape[0], rgb.shape[1])
+            return rgb
+    if isinstance(image, Image.Image):
+        rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
+        _validate_rgb_dimensions(rgb.shape[0], rgb.shape[1])
+        return rgb
+
+    arr = np.asarray(image)
+    if arr.size == 0:
+        raise ValueError("Przekazano pustą tablicę obrazu (0 pikseli).")
+    if arr.ndim == 2:
+        arr = np.stack([arr, arr, arr], axis=-1)
+    elif arr.ndim == 3 and arr.shape[2] == 4:
+        arr = arr[:, :, :3]
+    elif arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError(f"Oczekiwano obrazu RGB (H, W, 3), otrzymano kształt {arr.shape}.")
+
+    _validate_rgb_dimensions(arr.shape[0], arr.shape[1])
+
+    if np.issubdtype(arr.dtype, np.floating):
+        finite_mask = np.isfinite(arr)
+        if not finite_mask.any():
+            raise ValueError("Obraz zawiera wyłącznie wartości nieliczbowe (NaN / Inf).")
+        if float(finite_mask.mean()) < 0.5:
+            raise ValueError("Obraz jest uszkodzony (ponad 50% pikseli ma wartość NaN / Inf).")
+        clean = np.where(finite_mask, arr, 0.0)
+        if float(np.max(clean)) <= 1.0 and float(np.min(clean)) >= 0.0:
+            clean = clean * 255.0
+        arr = np.clip(clean, 0.0, 255.0).astype(np.uint8)
+    else:
+        arr = np.clip(arr, 0, 255).astype(np.uint8)
+    return arr
+
+
+def _extract_expected_pipeline_columns(pipeline: Any) -> Tuple[List[str], List[str], List[str]]:
+    """
+    Odczytuje listę kolumn wejściowych oczekiwanych przez zapisany `Pipeline` Late Fusion,
+    wraz z rozbiciem na kolumny kategoryczne i kolumny prawdopodobieństw `prob_*`.
+    """
+    all_cols: List[str] = []
+    cat_cols: List[str] = []
+    prob_cols: List[str] = []
+
+    if hasattr(pipeline, "feature_names_in_"):
+        all_cols = [str(c) for c in pipeline.feature_names_in_]
+
+    preprocessor = None
+    if hasattr(pipeline, "named_steps") and "preprocessor" in pipeline.named_steps:
+        preprocessor = pipeline.named_steps["preprocessor"]
+
+    if preprocessor is not None and hasattr(preprocessor, "transformers_"):
+        for name, _transformer, cols in preprocessor.transformers_:
+            if cols == "drop" or cols is None:
+                continue
+            col_list = (
+                [str(c) for c in cols]
+                if isinstance(cols, (list, tuple, np.ndarray, pd.Index))
+                else [str(cols)]
+            )
+            for c in col_list:
+                if c not in all_cols:
+                    all_cols.append(c)
+            if "cat" in str(name).lower():
+                cat_cols.extend(col_list)
+            elif "prob" in str(name).lower():
+                prob_cols.extend(col_list)
+
+    if not prob_cols:
+        prob_cols = [c for c in all_cols if c.startswith("prob_") and not c.endswith("_pat_z")]
+
+    return all_cols, cat_cols, prob_cols
+
+
+def _build_meta_feature_frame_with_stats(
+    cnn_probs: np.ndarray,
+    class_names: Sequence[str],
+    metadata: ClinicalMetadata,
+    pipeline: Any,
+) -> Tuple[pd.DataFrame, int, int]:
+    """
+    Konstruuje 1-wierszową ramkę `pd.DataFrame` zgodną ze schematem `Pipeline` Late Fusion
+    oraz zwraca liczniki kolumn 3D-TBP uzupełnianych medianą i zneutralizowanych cech `*_pat_z`.
+    """
+    expected_cols, cat_cols, prob_cols = _extract_expected_pipeline_columns(pipeline)
+    cat_set = set(cat_cols)
+    prob_set = set(prob_cols)
+
+    prob_map: Dict[str, float] = {}
+    for idx, cls_name in enumerate(class_names):
+        val = float(cnn_probs[idx]) if idx < len(cnn_probs) else 0.0
+        prob_map[sanitize_class_column_name(cls_name)] = val
+
+    for expected_prob_col in prob_set:
+        if expected_prob_col not in prob_map:
+            logger.warning(
+                "Potok Late Fusion oczekuje nieznanej kolumny prawdopodobieństwa '%s' — ustawiono 0.0.",
+                expected_prob_col,
+            )
+            prob_map[expected_prob_col] = 0.0
+
+    age_val = metadata.normalized_age()
+    sex_val = metadata.normalized_sex()
+    site_val = metadata.normalized_site()
+    diam_val = metadata.normalized_diameter()
+    lesion_count_log = float(np.log1p(max(1, int(metadata.patient_lesion_count))))
+
+    known_values: Dict[str, Any] = {
+        **prob_map,
+        "age_approx": np.nan if age_val is None else float(age_val),
+        "clin_size_long_diam_mm": float(diam_val),
+        "age_is_missing": 1.0 if age_val is None else 0.0,
+        "sex_is_missing": 1.0 if sex_val is None else 0.0,
+        "sex": np.nan if sex_val is None else sex_val,
+        "anatom_site_general": np.nan if site_val is None else site_val,
+        "patient_lesion_count": lesion_count_log,
+    }
+
+    if not expected_cols:
+        expected_cols = list(known_values.keys())
+
+    row: Dict[str, Any] = {}
+    imputed_tbp_count = 0
+    neutral_pat_z_count = 0
+    for col in expected_cols:
+        if col in known_values:
+            row[col] = known_values[col]
+        elif col.endswith("_pat_z"):
+            # Dla pojedynczej badanej zmiany neutralny z-score wewnątrz pacjenta wynosi 0.0
+            row[col] = 0.0
+            neutral_pat_z_count += 1
+        elif col in cat_set:
+            row[col] = np.nan
+        else:
+            # Nieobserwowane cechy 3D-TBP uzupełni wbudowany SimpleImputer(strategy="median")
+            row[col] = np.nan
+            if col.startswith("tbp_"):
+                imputed_tbp_count += 1
+
+    df = pd.DataFrame([row], columns=expected_cols)
+    for col in expected_cols:
+        if col in cat_set:
+            df[col] = df[col].astype(object)
+        else:
+            df[col] = pd.to_numeric(df[col], errors="coerce").astype(np.float64)
+    return df, imputed_tbp_count, neutral_pat_z_count
+
+
+def build_meta_feature_frame(
+    cnn_probs: np.ndarray,
+    class_names: Sequence[str],
+    metadata: ClinicalMetadata,
+    pipeline: Any,
+) -> pd.DataFrame:
+    """
+    Konstruuje 1-wierszową ramkę `pd.DataFrame` w pełni zgodną ze schematem kolumn
+    wytrenowanego potoku `meta_classifier_best.joblib` (w tym opcjonalnych kolumn
+    3D-TBP oraz wewnątrzpacjenckich cech *Ugly Duckling*).
+    """
+    df, _, _ = _build_meta_feature_frame_with_stats(
+        cnn_probs=cnn_probs,
+        class_names=class_names,
+        metadata=metadata,
+        pipeline=pipeline,
+    )
+    return df
+
+
+def _heuristic_demo_fusion(
+    cnn_probs: np.ndarray,
+    class_names: Sequence[str],
+    metadata: ClinicalMetadata,
+) -> np.ndarray:
+    """
+    Delikatna, deterministyczna modulacja prawdopodobieństw dla trybu demonstracyjnego
+    (gdy brak pliku `.joblib`), odzwierciedlająca główne kierunki z analizy EDA i SHAP
+    (wiek, średnica zmiany, lokalizacja w obszarze głowy/szyi).
+    """
+    logits = np.log(np.clip(np.asarray(cnn_probs, dtype=np.float64), 1e-6, 1.0))
+
+    age = metadata.normalized_age()
+    diam = metadata.normalized_diameter()
+    site = metadata.normalized_site()
+
+    risk_shift = 0.0
+    if age is not None:
+        risk_shift += float(np.clip((age - 55.0) / 40.0, -0.5, 0.7)) * 0.45
+    risk_shift += float(np.clip((diam - 5.0) / 10.0, -0.4, 1.0)) * 0.55
+    if site == "head/neck":
+        risk_shift += 0.20
+
+    adjusted = logits.copy()
+    for idx, cls_name in enumerate(class_names):
+        if is_malignant_class(cls_name):
+            adjusted[idx] += risk_shift
+        elif "benign (unspecified)" in cls_name.lower():
+            adjusted[idx] -= 0.5 * risk_shift
+
+    adjusted -= float(np.max(adjusted))
+    exp_vals = np.exp(adjusted)
+    return exp_vals / float(np.sum(exp_vals))
+
+
+class DiagnosticInferenceEngine:
+    """
+    Główny silnik wnioskowania obsługujący pojedyncze przypadki kliniczne
+    dla aplikacji Gradio (`app.py`), z synchronizacją wątków dla hooków Grad-CAM.
+    """
+
+    def __init__(
+        self,
+        architecture: str = "densenet121",
+        weights_path: Optional[Union[str, Path]] = None,
+        meta_model_path: Optional[Union[str, Path]] = None,
+        class_weights_path: Optional[Union[str, Path]] = None,
+        models_dir: Union[str, Path] = PROJECT_ROOT / "models",
+        optuna_params_path: Optional[Union[str, Path]] = None,
+        hf_repo_id: Optional[str] = None,
+        img_size: int = DEFAULT_IMG_SIZE,
+        device: Optional[Union[torch.device, str]] = None,
+        allow_demo_fallback: bool = True,
+    ) -> None:
+        if architecture not in SUPPORTED_ARCHITECTURES:
+            raise ValueError(
+                f"Nieobsługiwana architektura '{architecture}'. "
+                f"Dozwolone: {', '.join(SUPPORTED_ARCHITECTURES)}."
+            )
+
+        self.architecture = architecture
+        self.models_dir = Path(models_dir)
+        self.hf_repo_id = hf_repo_id
+        self.img_size = int(img_size)
+        self.device = torch.device(device) if device is not None else get_device()
+        self._infer_lock = threading.Lock()
+
+        self.class_names = load_canonical_class_names(class_weights_path)
+        self.display_labels = [format_display_label(name) for name in self.class_names]
+
+        self.calibration = CalibrationConfig()
+        self.transform = get_pad_to_16_transforms(
+            max_size=self.img_size,
+            pad_divisor=16,
+            pad_to_square=True,
+            normalize=True,
+            to_tensor=True,
+        )
+
+        self.cnn_weights_path: Optional[Path] = discover_cnn_weights(
+            architecture=self.architecture,
+            models_dir=self.models_dir,
+            explicit_path=weights_path,
+        )
+
+
+        self.meta_model_path: Optional[Path] = discover_meta_classifier(
+            architecture=self.architecture,
+            models_dir=self.models_dir,
+            explicit_path=meta_model_path,
+        )
+
+
+        self.warnings: List[str] = []
+        self.cnn_is_demo: bool = False
+        self.meta_is_demo: bool = False
+        self.model: nn.Module = self._load_cnn_model(allow_demo_fallback=allow_demo_fallback)
+        self.meta_pipeline: Optional[Any] = self._load_meta_pipeline(
+            allow_demo_fallback=allow_demo_fallback
+        )
+        self.is_demo_mode: bool = self.cnn_is_demo or self.meta_is_demo
+
+    def _load_cnn_model(self, allow_demo_fallback: bool) -> nn.Module:
+        if self.cnn_weights_path is not None and self.cnn_weights_path.is_file():
+            try:
+                model = get_model(
+                    num_classes=len(self.class_names),
+                    device=self.device,
+                    pretrained=False,
+                    model_name=self.architecture,
+                )
+                state_dict = load_checkpoint_state(self.cnn_weights_path, self.device)
+                model.load_state_dict(state_dict, strict=True)
+                model.eval()
+                return model
+            except Exception as exc:
+                if not allow_demo_fallback:
+                    raise
+                logger.warning(
+                    "Nie udało się wczytać wag CNN '%s': %s — przełączono na tryb demonstracyjny.",
+                    self.cnn_weights_path,
+                    exc,
+                )
+                self.cnn_weights_path = None
+
+        if not allow_demo_fallback:
+            raise FileNotFoundError(
+                f"Nie znaleziono pliku wag CNN dla '{self.architecture}' w katalogu {self.models_dir}."
+            )
+
+        # Deterministyczna inicjalizacja w trybie demonstracyjnym bez mutowania globalnego RNG PyTorcha
+        with torch.random.fork_rng():
+            torch.manual_seed(42)
+            model = get_model(
+                num_classes=len(self.class_names),
+                device=self.device,
+                pretrained=False,
+                model_name=self.architecture,
+            )
+        model.eval()
+        self.cnn_is_demo = True
+        self.warnings.append(
+            f"Brak lokalnego checkpointu CNN (`{self.architecture}`) w `{self.models_dir}` — "
+            "aktywowano wagi demonstracyjne. Pobierz artefakty komendą "
+            "`python src/utils/artifact_sync.py --download`."
+        )
+        return model
+
+    def _load_meta_pipeline(self, allow_demo_fallback: bool) -> Optional[Any]:
+        if self.meta_model_path is not None and self.meta_model_path.is_file():
+            try:
+                return joblib.load(self.meta_model_path)
+            except Exception as exc:
+                if not allow_demo_fallback:
+                    raise
+                logger.warning(
+                    "Nie udało się wczytać meta-klasyfikatora '%s': %s — przełączono na fuzję demo.",
+                    self.meta_model_path,
+                    exc,
+                )
+                self.meta_model_path = None
+
+        if not allow_demo_fallback:
+            raise FileNotFoundError(
+                f"Nie znaleziono meta-klasyfikatora Late Fusion (.joblib) dla '{self.architecture}' "
+                f"w katalogu {self.models_dir}."
+            )
+
+        self.meta_is_demo = True
+        expected_hint = (
+            "`meta_classifier_best.joblib`"
+            if self.architecture == "densenet121"
+            else "`efficientnet_b4/late_fusion/meta_classifier_best.joblib`"
+        )
+        self.warnings.append(
+            f"Brak dedykowanego meta-klasyfikatora {expected_hint} dla `{self.architecture}` — "
+            "używana jest demonstracyjna fuzja heurystyczna."
+        )
+        return None
+
+    def preprocess_image(
+        self,
+        image: Union[Image.Image, np.ndarray, str, Path],
+    ) -> Tuple[torch.Tensor, np.ndarray]:
+        """Zwraca tensor `(1, 3, H, W)` na aktywnym urządzeniu oraz zdenormalizowany obraz RGB `[0, 1]`."""
+        rgb_uint8 = prepare_rgb_image(image)
+        transformed = self.transform(image=rgb_uint8)["image"]
+        input_tensor = transformed.unsqueeze(0).to(self.device)
+        original_rgb = unnormalize_rgb_tensor(input_tensor, mean=NORM_MEAN, std=NORM_STD)
+        return input_tensor, original_rgb
+
+    def _predict_cnn(self, input_tensor: torch.Tensor) -> np.ndarray:
+        self.model.eval()
+        with torch.no_grad():
+            logits = self.model(input_tensor)
+            probs = torch.softmax(logits, dim=1)[0].detach().cpu().numpy()
+        return np.asarray(probs, dtype=np.float64)
+
+    def _predict_fusion(
+        self,
+        cnn_probs: np.ndarray,
+        metadata: ClinicalMetadata,
+    ) -> Tuple[np.ndarray, bool, int, int]:
+        if self.meta_pipeline is None:
+            return _heuristic_demo_fusion(cnn_probs, self.class_names, metadata), False, 0, 0
+
+        feature_df, imputed_tbp, neutral_pat_z = _build_meta_feature_frame_with_stats(
+            cnn_probs=cnn_probs,
+            class_names=self.class_names,
+            metadata=metadata,
+            pipeline=self.meta_pipeline,
+        )
+        raw_probs = np.asarray(self.meta_pipeline.predict_proba(feature_df), dtype=np.float64)[0]
+
+        # Dopasowanie kolejności klas z estymatora sklearn (`classes_`) do kanonicznej listy klas
+        aligned = np.zeros(len(self.class_names), dtype=np.float64)
+        estimator_classes = getattr(self.meta_pipeline, "classes_", None)
+        if estimator_classes is not None and len(estimator_classes) == len(raw_probs):
+            for col_i, cls_id in enumerate(estimator_classes):
+                idx = int(cls_id)
+                if 0 <= idx < len(aligned):
+                    aligned[idx] = float(raw_probs[col_i])
+        else:
+            limit = min(len(aligned), len(raw_probs))
+            aligned[:limit] = raw_probs[:limit]
+
+        total = float(aligned.sum())
+        if total > 0.0:
+            aligned /= total
+        return aligned, True, imputed_tbp, neutral_pat_z
+
+    def _resolve_gradcam_target_index(
+        self,
+        decision_probs: np.ndarray,
+        target_class: Optional[Union[int, str]] = None,
+    ) -> int:
+        if target_class is None:
+            return int(np.argmax(decision_probs))
+        if isinstance(target_class, int):
+            return int(np.clip(target_class, 0, len(self.class_names) - 1))
+
+        cleaned = str(target_class).strip().lower()
+        if cleaned in {"", "auto", "top", "automatyczna (top predykcja)"}:
+            return int(np.argmax(decision_probs))
+
+        for idx, (raw_name, disp_name) in enumerate(zip(self.class_names, self.display_labels)):
+            if cleaned in {raw_name.lower(), disp_name.lower()}:
+                return idx
+        for idx, (raw_name, disp_name) in enumerate(zip(self.class_names, self.display_labels)):
+            if cleaned in raw_name.lower() or cleaned in disp_name.lower():
+                return idx
+        return int(np.argmax(decision_probs))
+
+    def predict(
+        self,
+        image: Union[Image.Image, np.ndarray, str, Path],
+        metadata: Optional[ClinicalMetadata] = None,
+        gradcam_target: Optional[Union[int, str]] = None,
+        apply_prior_calibration: bool = True,
+    ) -> PredictionResult:
+        """
+        Uruchamia pełny potok: preprocessing -> CNN -> Late Fusion -> Grad-CAM
+        dla pojedynczego obrazu i metadanych pacjenta.
+        """
+        meta = metadata if metadata is not None else ClinicalMetadata()
+        input_tensor, original_rgb = self.preprocess_image(image)
+
+        with self._infer_lock:
+            cnn_probs = self._predict_cnn(input_tensor)
+            raw_fusion_probs, used_meta, imputed_tbp, neutral_pat_z = self._predict_fusion(
+                cnn_probs, meta
+            )
+
+            prior_applied = False
+            prior_adjusted_probs = raw_fusion_probs.copy()
+
+
+            decision_probs = prior_adjusted_probs if prior_applied else raw_fusion_probs
+            target_idx = self._resolve_gradcam_target_index(decision_probs, gradcam_target)
+            overlay_uint8 = render_gradcam_overlay(
+                model=self.model,
+                input_tensor=input_tensor,
+                target_idx=target_idx,
+                mean=NORM_MEAN,
+                std=NORM_STD,
+            )
+
+        side_by_side = hstack_original_and_cam(original_rgb, overlay_uint8)
+
+        # Spójność kliniczna: wykres prawdopodobieństw i klasa dominująca a posteriori
+        # bazują na rzeczywistych prawdopodobieństwach `raw_fusion_probs`, a nie na przeskalowanym
+        # indeksie MCC (gdzie `scale ~ 0.024` sztucznie zawyżałby małe prawdopodobieństwa do >40%).
+        top_idx = int(np.argmax(raw_fusion_probs))
+        cal_top_idx = int(np.argmax(prior_adjusted_probs))
+        mal_indices = [i for i, name in enumerate(self.class_names) if is_malignant_class(name)]
+        malignant_raw_prob = float(np.clip(sum(raw_fusion_probs[i] for i in mal_indices), 0.0, 1.0))
+        malignant_cnn_prob = float(np.clip(sum(cnn_probs[i] for i in mal_indices), 0.0, 1.0))
+        risk_level = "WYSOKIE RYZYKO" if malignant_raw_prob >= 0.25 else ("PODWYŻSZONE RYZYKO" if malignant_raw_prob >= self.calibration.malignant_threshold else "NISKIE RYZYKO")
+
+        cnn_prob_dict = {
+            self.display_labels[i]: float(cnn_probs[i]) for i in range(len(self.class_names))
+        }
+        fusion_prob_dict = {
+            self.display_labels[i]: float(raw_fusion_probs[i]) for i in range(len(self.class_names))
+        }
+        prior_adj_dict = {
+            self.display_labels[i]: float(prior_adjusted_probs[i])
+            for i in range(len(self.class_names))
+        }
+
+        call_warnings = list(self.warnings)
+        if imputed_tbp > 0 or neutral_pat_z > 0:
+            call_warnings.append(
+                f"Formularz obejmuje 5 cech klinicznych — nieobserwowane cechy morfometryczne "
+                f"3D-TBP ({imputed_tbp}) uzupełniono medianą populacyjną potoku, a cechy "
+                f"wewnątrzpacjenckie `*_pat_z` ({neutral_pat_z}) przyjęto jako neutralne `0.0`."
+            )
+
+        return PredictionResult(
+            class_names=list(self.class_names),
+            display_labels=list(self.display_labels),
+            cnn_probabilities=cnn_prob_dict,
+            fusion_probabilities=fusion_prob_dict,
+            top_class_name=self.class_names[top_idx],
+            top_display_label=self.display_labels[top_idx],
+            top_probability=float(raw_fusion_probs[top_idx]),
+            malignant_probability=malignant_raw_prob,
+            malignant_raw_probability=malignant_raw_prob,
+            malignant_cnn_probability=malignant_cnn_prob,
+            malignant_threshold=self.calibration.malignant_threshold,
+            risk_level=risk_level,
+            gradcam_overlay=overlay_uint8,
+            gradcam_side_by_side=side_by_side,
+            gradcam_target_label=self.display_labels[target_idx],
+            architecture=self.architecture,
+            used_meta_classifier=used_meta,
+            prior_calibration_applied=prior_applied,
+            is_demo_mode=self.is_demo_mode,
+            prior_adjusted_probabilities=prior_adj_dict,
+            calibrated_top_class_name=self.class_names[cal_top_idx],
+            calibrated_top_display_label=self.display_labels[cal_top_idx],
+            calibrated_top_score=float(prior_adjusted_probs[cal_top_idx]),
+            prior_scale_used=float(self.calibration.majority_prior_scale if prior_applied else 1.0),
+            cnn_is_demo=self.cnn_is_demo,
+            meta_is_demo=self.meta_is_demo,
+            imputed_tbp_count=imputed_tbp,
+            neutral_pat_z_count=neutral_pat_z,
+            warnings=call_warnings,
+        )
