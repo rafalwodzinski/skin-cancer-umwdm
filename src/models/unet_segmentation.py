@@ -21,6 +21,7 @@ from PIL import Image
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset, Subset
+from tqdm import tqdm
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
@@ -552,6 +553,45 @@ def dilate_binary_mask(
     return cv2.dilate(binary, kernel, iterations=iterations)
 
 
+def _resolve_metadata_image_paths(metadata: pd.DataFrame, images_dir: Path) -> List[Path]:
+    """Szybkie, wektoryzowane mapowanie kolumn `nazwa_pliku` / `isic_id` na ścieżki obrazów."""
+    has_nazwa = "nazwa_pliku" in metadata.columns
+    has_isic = "isic_id" in metadata.columns
+    if not (has_nazwa or has_isic):
+        raise ValueError("Metadane muszą zawierać `isic_id` lub `nazwa_pliku`.")
+
+    nazwa_vals = metadata["nazwa_pliku"].tolist() if has_nazwa else [None] * len(metadata)
+    isic_vals = metadata["isic_id"].tolist() if has_isic else [None] * len(metadata)
+
+    # Jednorazowy indeks katalogu (O(N) zamiast 3*N wywołań stat() przy 400k plików)
+    files_by_name: Dict[str, Path] = {}
+    files_by_stem: Dict[str, Path] = {}
+    for entry in images_dir.iterdir():
+        if entry.is_file() and entry.suffix.lower() in IMAGE_EXTENSIONS:
+            files_by_name[entry.name] = entry
+            files_by_stem.setdefault(entry.stem, entry)
+
+    resolved: List[Path] = []
+    for nazwa, isic_id in zip(nazwa_vals, isic_vals):
+        stem: Optional[str] = None
+        if nazwa is not None and pd.notna(nazwa):
+            image_name = str(nazwa)
+            if image_name in files_by_name:
+                resolved.append(files_by_name[image_name])
+                continue
+            stem = Path(image_name).stem
+        elif isic_id is not None and pd.notna(isic_id):
+            stem = str(isic_id)
+        else:
+            raise ValueError("Metadane muszą zawierać niepusty `isic_id` lub `nazwa_pliku`.")
+
+        if stem in files_by_stem:
+            resolved.append(files_by_stem[stem])
+        else:
+            raise FileNotFoundError(f"Nie znaleziono obrazu '{stem}' w katalogu '{images_dir}'.")
+    return resolved
+
+
 def generate_masks(
     metadata: pd.DataFrame,
     images_dir: Path,
@@ -564,8 +604,9 @@ def generate_masks(
     threshold: float = 0.5,
     dilation_kernel: int = 3,
     dilation_iterations: int = 1,
+    overwrite: bool = False,
 ) -> List[Path]:
-    """Generuje i zapisuje zdylatowane maski dla wszystkich obrazów z metadanych."""
+    """Generuje i zapisuje zdylatowane maski dla wszystkich obrazów z metadanych (z opcją wznowienia)."""
     if img_size % 32 != 0:
         raise ValueError("`img_size` musi być podzielny przez 32 dla stabilnego wyjścia U-Net.")
     if batch_size < 1 or num_workers < 0:
@@ -575,13 +616,32 @@ def generate_masks(
     if not ({"isic_id", "nazwa_pliku"} & set(metadata.columns)):
         raise ValueError("Metadane muszą zawierać `isic_id` lub `nazwa_pliku`.")
 
-    image_paths = [_resolve_metadata_image(row, images_dir) for _, row in metadata.iterrows()]
+    image_paths = _resolve_metadata_image_paths(metadata, images_dir)
     stems = [path.stem for path in image_paths]
     if len(set(stems)) != len(stems):
         raise ValueError("Metadane zawierają powtarzające się identyfikatory obrazów.")
 
     masks_dir.mkdir(parents=True, exist_ok=True)
-    dataset = MaskInferenceDataset(image_paths, img_size=img_size)
+    saved_paths: List[Path] = []
+    pending_paths: List[Path] = []
+    for image_path in image_paths:
+        target_mask = masks_dir / f"{image_path.stem}.png"
+        if not overwrite and target_mask.is_file() and target_mask.stat().st_size > 0:
+            saved_paths.append(target_mask)
+        else:
+            pending_paths.append(image_path)
+
+    if saved_paths and pending_paths:
+        LOGGER.info(
+            "Wznowienie generowania masek: pominięto %d gotowych, do wygenerowania %d.",
+            len(saved_paths),
+            len(pending_paths),
+        )
+    elif saved_paths and not pending_paths:
+        LOGGER.info("Wszystkie %d masek już istnieją w %s — pomijam inferencję.", len(saved_paths), masks_dir)
+        return saved_paths
+
+    dataset = MaskInferenceDataset(pending_paths, img_size=img_size)
     loader = DataLoader(
         dataset,
         batch_size=batch_size,
@@ -590,10 +650,9 @@ def generate_masks(
         pin_memory=device.type == "cuda",
     )
 
-    saved_paths: List[Path] = []
     model.eval()
     with torch.no_grad():
-        for batch in loader:
+        for batch in tqdm(loader, desc="  Generowanie masek U-Net", leave=False):
             (
                 images,
                 original_heights,
@@ -730,6 +789,17 @@ def _metrics_from_predictions(payload: Dict[str, object]) -> Dict[str, float]:
     }
 
 
+def _resolve_fold_prediction_path(base_dir: Path, fold: int, filename: str) -> Path:
+    """Obsługuje zarówno zagnieżdżony układ `base_dir/fold_{k}/<plik>`, jak i płaski `base_dir/<plik>`."""
+    nested = base_dir / f"fold_{fold}" / filename
+    if nested.is_file():
+        return nested
+    flat = base_dir / filename
+    if flat.is_file():
+        return flat
+    return nested
+
+
 def build_comparison_table(
     baseline_dir: Path,
     masked_dir: Path,
@@ -750,8 +820,8 @@ def build_comparison_table(
     rows = []
     for fold in folds:
         filename = f"DenseNet-121_predykcje_fold_{fold}.json"
-        baseline = _read_fold_predictions(baseline_dir / f"fold_{fold}" / filename)
-        masked = _read_fold_predictions(masked_dir / f"fold_{fold}" / filename)
+        baseline = _read_fold_predictions(_resolve_fold_prediction_path(baseline_dir, fold, filename))
+        masked = _read_fold_predictions(_resolve_fold_prediction_path(masked_dir, fold, filename))
         if baseline["class_names"] != masked["class_names"]:
             raise ValueError(f"Fold {fold}: klasy baseline i masked nie są zgodne.")
         if baseline["y_true"] != masked["y_true"]:
@@ -860,12 +930,30 @@ def _classifier_command(
 
 
 def run_classifier_cv(args: argparse.Namespace, folds: Sequence[int]) -> None:
-    """Trenuje baseline i wariant maskowany na tych samych foldach, po czym zapisuje CSV."""
+    """Trenuje baseline (lub wykorzystuje istniejący `--baseline-dir`) i wariant maskowany na tych samych foldach."""
     train_script = PROJECT_ROOT / "train.py"
-    baseline_dir = args.output_dir / "classifier_baseline"
     masked_dir = args.output_dir / "classifier_masked"
+
+    reuse_baseline = args.baseline_dir is not None
+    baseline_dir = args.baseline_dir if reuse_baseline else (args.output_dir / "classifier_baseline")
+    if reuse_baseline:
+        missing = [
+            fold
+            for fold in folds
+            if not _resolve_fold_prediction_path(
+                baseline_dir, fold, f"DenseNet-121_predykcje_fold_{fold}.json"
+            ).is_file()
+        ]
+        if missing:
+            raise FileNotFoundError(
+                f"Wskazano --baseline-dir={baseline_dir}, ale brakuje predykcji DenseNet-121 "
+                f"dla foldów: {missing}."
+            )
+        LOGGER.info("Ponowne wykorzystanie istniejących predykcji baseline z: %s", baseline_dir)
+
     for fold in folds:
-        for masked, output_dir in ((False, baseline_dir), (True, masked_dir)):
+        variants = [(True, masked_dir)] if reuse_baseline else [(False, baseline_dir), (True, masked_dir)]
+        for masked, output_dir in variants:
             command = _classifier_command(
                 args=args,
                 train_script=train_script,
@@ -1044,8 +1132,19 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--finetune-epochs", type=int, default=12, help="Liczba epok dostrajania DenseNet.")
     parser.add_argument("--warmup-lr", type=float, default=1e-3, help="Współczynnik uczenia głowicy DenseNet.")
     parser.add_argument("--finetune-lr", type=float, default=3e-5, help="Współczynnik uczenia dostrajania DenseNet.")
-    parser.add_argument("--warmup-patience", type=int, default=5, help="Cierpliwość zatrzymania treningu głowicy.")
-    parser.add_argument("--finetune-patience", type=int, default=12, help="Cierpliwość zatrzymania dostrajania.")
+    parser.add_argument("--warmup-patience", type=int, default=2, help="Cierpliwość zatrzymania treningu głowicy.")
+    parser.add_argument("--finetune-patience", type=int, default=4, help="Cierpliwość zatrzymania dostrajania.")
+    parser.add_argument(
+        "--baseline-dir",
+        type=Path,
+        default=None,
+        help="Opcjonalny katalog z gotowymi predykcjami baseline (np. models/), pomijający ponowny trening baseline.",
+    )
+    parser.add_argument(
+        "--overwrite-masks",
+        action="store_true",
+        help="Wymusza nadpisanie istniejących masek w --masks-dir zamiast wznawiania.",
+    )
     parser.add_argument("--weight-decay", type=float, default=1e-2, help="Współczynnik regularyzacji L2.")
     parser.add_argument(
         "--weight-strategy",
@@ -1113,6 +1212,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "segmentation_masks_dir",
         "unet_checkpoint",
         "class_weights_path",
+        "baseline_dir",
     ):
         path = getattr(args, path_attribute)
         if path is not None:
@@ -1186,6 +1286,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         threshold=args.mask_threshold,
         dilation_kernel=args.dilation_kernel,
         dilation_iterations=args.dilation_iterations,
+        overwrite=args.overwrite_masks,
     )
     LOGGER.info(
         "Wygenerowano %d masek (w tym dla testu) w %s.",

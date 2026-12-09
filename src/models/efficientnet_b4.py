@@ -176,15 +176,34 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--gradient-accumulation-steps", type=int, default=8)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--img-size", type=int, default=256)
-    parser.add_argument("--warmup-epochs", type=int, default=10)
-    parser.add_argument("--finetune-epochs", type=int, default=60)
+    parser.add_argument("--warmup-epochs", type=int, default=3)
+    parser.add_argument("--finetune-epochs", type=int, default=12)
+    parser.add_argument("--warmup-patience", type=int, default=2)
+    parser.add_argument("--finetune-patience", type=int, default=4)
     parser.add_argument("--warmup-lr", type=float, default=1e-3)
     parser.add_argument("--finetune-lr", type=float, default=3e-5)
     parser.add_argument("--weight-decay", type=float, default=1e-2)
+    parser.add_argument(
+        "--weight-strategy",
+        type=str,
+        default="auto",
+        choices=["auto", "json", "json_sqrt", "sqrt", "balanced", "none"],
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default=None)
-    parser.add_argument("--max-majority-ratio", type=float, default=None)
-    parser.add_argument("--late-fusion-trials", type=int, default=30)
+    parser.add_argument(
+        "--max-majority-ratio",
+        type=float,
+        default=15.0,
+        help="Limit stosunku klasy dominującej w BalancedEpochSampler (<=0 wyłącza; domyślnie 15.0 jak w baseline DenseNet).",
+    )
+    parser.add_argument(
+        "--minority-repeat",
+        type=int,
+        default=2,
+        help="Krotność powtórzenia klas mniejszościowych przy BalancedEpochSampler (domyślnie 2 jak w baseline DenseNet).",
+    )
+    parser.add_argument("--late-fusion-trials", type=int, default=50)
     parser.add_argument("--late-fusion-splits", type=int, default=5)
     parser.add_argument("--no-pretrained", action="store_true")
     parser.add_argument("--skip-late-fusion", action="store_true")
@@ -193,6 +212,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         parser.error("--folds musi zawierać unikalne, nieujemne indeksy.")
     if args.gradient_accumulation_steps < 1:
         parser.error("--gradient-accumulation-steps musi być dodatnie.")
+    if args.minority_repeat < 1:
+        parser.error("--minority-repeat musi wynosić co najmniej 1.")
     if args.late_fusion_trials < 1 or args.late_fusion_splits < 2:
         parser.error("Optuna wymaga co najmniej jednego triala, a CV co najmniej dwóch foldów.")
     return args
@@ -261,17 +282,25 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "--img-size", str(args.img_size),
             "--warmup-epochs", str(args.warmup_epochs),
             "--finetune-epochs", str(args.finetune_epochs),
+            "--warmup-patience", str(args.warmup_patience),
+            "--finetune-patience", str(args.finetune_patience),
             "--warmup-lr", str(args.warmup_lr),
             "--finetune-lr", str(args.finetune_lr),
             "--weight-decay", str(args.weight_decay),
+            "--weight-strategy", str(args.weight_strategy),
             "--seed", str(args.seed),
         ]
         if args.class_weights_path:
             command.extend(["--class-weights-path", str(args.class_weights_path)])
         if args.device:
             command.extend(["--device", args.device])
-        if args.max_majority_ratio is not None:
-            command.extend(["--max-majority-ratio", str(args.max_majority_ratio)])
+        if args.max_majority_ratio is not None and args.max_majority_ratio > 0:
+            command.extend(
+                [
+                    "--max-majority-ratio", str(args.max_majority_ratio),
+                    "--minority-repeat", str(args.minority_repeat),
+                ]
+            )
         if args.no_pretrained:
             command.append("--no-pretrained")
 

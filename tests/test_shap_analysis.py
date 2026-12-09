@@ -13,6 +13,7 @@ from sklearn.preprocessing import FunctionTransformer
 
 from src.models.shap_analysis import (
     _class_index,
+    _discover_train_paths,
     _normalize_shap_values,
     run_shap_analysis,
 )
@@ -41,20 +42,42 @@ def test_normalize_multiclass_shap_layouts():
     )
 
 
-def test_class_index_marks_bcc_proxy_instead_of_claiming_exact_bcc():
-    index, display_name, is_proxy = _class_index(
-        ["Benign", "Malignant epidermal proliferations", "Melanoma"],
+def test_class_index_maps_isic2024_follicular_class_to_bcc_not_scc():
+    """W ISIC 2024 iddx_2 klasa Follicular to 100% BCC, a epidermal to 100% SCC."""
+    index, display_name, is_iddx2_mapped = _class_index(
+        [
+            "Benign (unspecified)",
+            "Malignant adnexal epithelial proliferations - Follicular",
+            "Malignant epidermal proliferations",
+            "Malignant melanocytic proliferations (Melanoma)",
+        ],
         "BCC",
     )
 
     assert index == 1
-    assert "proxy" in display_name
-    assert is_proxy
+    assert "Follicular" in display_name
+    assert "BCC" in display_name
+    assert is_iddx2_mapped
+
+
+def test_class_index_rejects_epidermal_scc_as_bcc():
+    with pytest.raises(ValueError, match="Nie znaleziono klasy BCC"):
+        _class_index(["Benign", "Malignant epidermal proliferations", "Melanoma"], "BCC")
+
+
+def test_discover_train_paths_supports_multiple_architectures(tmp_path):
+    for fold in (0, 1, 2):
+        (tmp_path / f"oof_efficientnet_b4_fold_{fold}.parquet").write_bytes(b"")
+    discovered = _discover_train_paths(tmp_path / "oof_efficientnet_b4_fold_0.parquet")
+    assert [p.name for p in discovered] == [
+        "oof_efficientnet_b4_fold_1.parquet",
+        "oof_efficientnet_b4_fold_2.parquet",
+    ]
 
 
 def test_class_index_prefers_exact_bcc_label():
     index, display_name, is_proxy = _class_index(
-        ["Malignant epidermal proliferations", "Basal cell carcinoma", "Melanoma"],
+        ["Malignant adnexal epithelial proliferations - Follicular", "Basal cell carcinoma", "Melanoma"],
         "BCC",
     )
 
@@ -64,7 +87,7 @@ def test_class_index_prefers_exact_bcc_label():
 
 
 def test_class_index_reports_missing_requested_class():
-    with pytest.raises(ValueError, match="Nie znaleziono osobnej klasy BCC"):
+    with pytest.raises(ValueError, match="Nie znaleziono klasy BCC"):
         _class_index(["Benign", "Melanoma"], "BCC")
 
 

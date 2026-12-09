@@ -41,14 +41,14 @@ skin-cancer-umwdm/
 │   │   └── visualize_augmentations.py # Podgląd transformacji Albumentations
 │   ├── models/
 │   │   ├── __init__.py
-│   │   ├── densenet.py       # Modele timm i ekstrakcja embeddingów
+│   │   ├── densenet.py       # Fabryka modeli timm (DenseNet-121, EfficientNet-B4) i ekstraktor embeddingów
 │   │   ├── efficientnet_b4.py # CV EfficientNet-B4, OOF, Late Fusion i porównanie architektur
-│   │   ├── densenet.py       # Architektura DenseNet-121 (timm), ekstraktor 1024 cech
-│   │   ├── unet_segmentation.py # Trening U-Net, maski dla ISIC i CV przed/po maskowaniu
-│   │   ├── extract_features.py # Eksport OOF .parquet (1024 cechy + prawdopodobieństwa + image_id)
+│   │   ├── extract_features.py # Eksport OOF .parquet (embeddingi CNN + prawdopodobieństwa + image_id)
 │   │   ├── feature_fusion.py # Eksperyment: Feature Fusion (Raw 1024 vs PCA-16) vs Late Fusion (SVC, RF)
 │   │   ├── late_fusion.py    # Late Fusion (Stacking OOF + metadane) + optymalizacja Optuna i eksport .joblib
-│   │   └── trainer.py        # Klasa Trainer (AMP, CrossEntropyLoss z wagami, CSVLogger)
+│   │   ├── shap_analysis.py  # Wyjaśnialność SHAP (globalne MEL/BCC + lokalne waterfall)
+│   │   ├── trainer.py        # Klasa Trainer (AMP, akumulacja gradientów, CrossEntropyLoss, CSVLogger)
+│   │   └── unet_segmentation.py # Trening U-Net, maski dla ISIC i CV przed/po maskowaniu
 │   └── utils/
 │       ├── __init__.py
 │       ├── artifact_sync.py  # Synchronizacja (download/upload) artefaktów modeli z Kaggle
@@ -68,8 +68,9 @@ skin-cancer-umwdm/
 │   ├── test_late_fusion.py   # Testy Late Fusion (Tylko obraz/klinika/Fuzja), Optuny i serializacji .joblib
 │   ├── test_metrics.py       # Weryfikacja metryk medycznych i CSVLoggera
 │   ├── test_prepare_splits.py # Testy zero-leakage StratifiedGroupKFold i wag klas
-│   ├── test_unet_segmentation.py # Maski U-Net, dylatacja, wizualizacja i porównanie CV
-│   └── test_trainer.py       # Testy CrossEntropyLoss z JSON, Trainera, CLI i eksportu OOF .parquet
+│   ├── test_shap_analysis.py # Testy wieloklasowego SHAP, mapowania MEL/BCC i raportu XAI
+│   ├── test_trainer.py       # Testy CrossEntropyLoss z JSON, Trainera, CLI i eksportu OOF .parquet
+│   └── test_unet_segmentation.py # Maski U-Net, dylatacja, wizualizacja i porównanie CV
 │
 ├── figures/                  # Wykresy i wizualizacje wygenerowane podczas badań
 │   ├── eda/                  # Wykresy z EDA klinicznej ISIC 2024 (.png)
@@ -304,14 +305,17 @@ python -m src.models.unet_segmentation \
     --images-dir data/raw/ISIC_2024_Training_Input \
     --segmentation-images-dir data/raw/ISIC_2018_Task1-2_Training_Input \
     --segmentation-masks-dir data/raw/ISIC_2018_Task1_Training_GroundTruth \
-    --device cuda
+    --baseline-dir models \
+    --device mps
 ```
 
 Wyniki trafiają do `models/unet_segmentation/`, `unet_masks/`,
 `figures/unet_segmentation_examples.png` oraz `reports/unet_cv_comparison.csv`.
 CSV zawiera metryki każdego foldu i średnią/odchylenie standardowe dla baseline,
-wariantu maskowanego oraz różnicy (`masked - baseline`). Dla istniejącego,
-kompletnego checkpointu można pominąć trening U-Net przez
+wariantu maskowanego oraz różnicy (`masked - baseline`). Przekazanie `--baseline-dir models`
+pozwala ponownie wykorzystać już wytrenowane predykcje DenseNet-121 bez powtarzania 5 foldów baseline'u.
+Istniejące maski w `unet_masks/` są domyślnie pomijane przy wznowieniu (`--overwrite-masks` wymusza nadpisanie).
+Dla istniejącego, kompletnego checkpointu można pominąć trening U-Net przez
 `--skip-unet-training --unet-checkpoint models/unet_segmentation/unet_segmentation.pth`.
 Opcjonalny `--unet-checkpoint` bez `--skip-unet-training` inicjalizuje model przed
 dostrojeniem na podanym zbiorze.
@@ -369,7 +373,7 @@ python -m src.models.shap_analysis \
     --metadata-path data/processed/splits_metadata.csv
 ```
 
-Skrypt domyślnie używa pozostałych plików `oof_densenet121_fold_*.parquet` jako treningu i ponownie dopasowuje pipeline z hiperparametrami `reports/optuna_best_params.json`, pozostawiając wskazany fold poza treningiem. Do wykrycia wycieku pacjentów i poprawnego mapowania metadanych wymagany jest `data/processed/splits_metadata.csv` wygenerowany przez `prepare_splits.py`. Skrypt nie używa syntetycznych metadanych. Dla Random Forest stosowany jest `shap.TreeExplainer`; inne estymatory wymagają danych tła przez `--background-path` i używają `shap.Explainer`. Wyniki trafiają do `figures/xai/` i `reports/shap_interpretation.md`. Jeśli etykiety nie zawierają osobnej klasy BCC, jako proxy używana jest szersza klasa `Malignant epidermal proliferations`, jawnie oznaczona w wykresie i raporcie; nie jest to wyjaśnienie specyficzne dla BCC.
+Skrypt domyślnie używa pozostałych plików `oof_<architektura>_fold_*.parquet` jako treningu i ponownie dopasowuje pipeline z hiperparametrami `reports/optuna_best_params.json`, pozostawiając wskazany fold poza treningiem. Do wykrycia wycieku pacjentów i poprawnego mapowania metadanych wymagany jest `data/processed/splits_metadata.csv` wygenerowany przez `prepare_splits.py`. Skrypt nie używa syntetycznych metadanych. Dla Random Forest stosowany jest `shap.TreeExplainer`; inne estymatory wymagają danych tła przez `--background-path` i używają `shap.Explainer`. Wyniki trafiają do `figures/xai/` i `reports/shap_interpretation.md`. W taksonomii ISIC 2024 (`iddx_2`) klasa `Malignant adnexal epithelial proliferations - Follicular` odpowiada w 100% (163/163) rakowi podstawnokomórkowemu (BCC), dlatego jest używana dla wykresu `shap_summary_bcc.png`.
 
 ### Krok 7: Challenger EfficientNet-B4 (`efficientnet_b4.py`)
 
