@@ -49,11 +49,13 @@ from src.models.gui_gradcam_mocks import (
     unnormalize_rgb_tensor,
 )
 from src.utils.device_check import get_device
+from src.utils.metrics import apply_majority_prior_scale
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_IMG_SIZE: int = 160
 MIN_IMAGE_DIM: int = 16
+DEFAULT_OPTUNA_PARAMS_PATH: Path = PROJECT_ROOT / "reports" / "optuna_best_params.json"
 DEFAULT_MALIGNANT_THRESHOLD: float = 0.05
 SUPPORTED_ARCHITECTURES: Tuple[str, ...] = ("densenet121", "efficientnet_b4")
 
@@ -204,6 +206,199 @@ def format_display_label(class_name: str) -> str:
         return CLINICAL_DISPLAY_LABELS[class_name]
     clean = str(class_name).strip()
     return clean if len(clean) <= 42 else clean[:41].rstrip() + "…"
+
+
+def discover_optuna_params_path(
+    architecture: str = "densenet121",
+    models_dir: Union[str, Path] = PROJECT_ROOT / "models",
+    explicit_path: Optional[Union[str, Path]] = None,
+) -> Optional[Path]:
+    """
+    Wyszukuje plik parametrów kalibracji Optuny (`optuna_best_params.json`) właściwy dla
+    wybranej architektury CNN, unikając mieszania kalibracji DenseNet-121 z EfficientNet-B4.
+    """
+    if explicit_path is not None:
+        return Path(explicit_path)
+
+    base = Path(models_dir)
+    if architecture == "efficientnet_b4":
+        candidates = [
+            base / "efficientnet_b4" / "late_fusion" / "optuna_best_params.json",
+            base / "efficientnet_b4" / "optuna_best_params.json",
+            base / "optuna_best_params_efficientnet_b4.json",
+            PROJECT_ROOT / "reports" / "efficientnet_b4_optuna_best_params.json",
+        ]
+    else:
+        candidates = [
+            base / "optuna_best_params.json",
+            DEFAULT_OPTUNA_PARAMS_PATH,
+        ]
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def load_calibration_config(
+    optuna_params_path: Optional[Union[str, Path]] = DEFAULT_OPTUNA_PARAMS_PATH,
+) -> CalibrationConfig:
+    """Wczytuje skalę kalibracji klasy dominującej oraz próg `malignant_best_threshold` z raportu Optuny."""
+    if optuna_params_path is None:
+        return CalibrationConfig()
+    path = Path(optuna_params_path)
+    if not path.is_file():
+        return CalibrationConfig()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        scale = float(payload.get("majority_prior_scale_median", 1.0))
+        maj_idx = int(payload.get("majority_class_idx", 0))
+        mal_metrics = payload.get("best_malignant_metrics") or {}
+        threshold = float(mal_metrics.get("malignant_best_threshold", DEFAULT_MALIGNANT_THRESHOLD))
+        return CalibrationConfig(
+            majority_prior_scale=scale,
+            majority_class_idx=maj_idx,
+            malignant_threshold=threshold,
+        )
+    except (OSError, ValueError, TypeError):
+        return CalibrationConfig()
+
+
+def resolve_hf_hub_artifact(
+    filename: str,
+    repo_id: Optional[str] = None,
+    token: Optional[str] = None,
+    revision: Optional[str] = None,
+    cache_dir: Optional[Union[str, Path]] = None,
+) -> Optional[Path]:
+    """
+    Opcjonalnie pobiera plik wag modelu z Hugging Face Hub, gdy ustawiono zmienną
+    środowiskową `HF_MODEL_REPO_ID` (ułatwia lekki deploy na Hugging Face Spaces
+    bez trzymania dużych plików `.pth`/`.joblib` bezpośrednio w repozytorium Git).
+    """
+    resolved_repo = (repo_id or os.getenv("HF_MODEL_REPO_ID", "")).strip()
+    if not resolved_repo:
+        return None
+    resolved_token = (token or os.getenv("HF_TOKEN", "")).strip() or None
+    resolved_revision = (revision or os.getenv("HF_MODEL_REVISION", "")).strip() or None
+    try:
+        from huggingface_hub import hf_hub_download
+
+        downloaded = hf_hub_download(
+            repo_id=resolved_repo,
+            filename=filename,
+            token=resolved_token,
+            revision=resolved_revision,
+            cache_dir=str(cache_dir) if cache_dir is not None else None,
+        )
+        path = Path(downloaded)
+        return path if path.is_file() else None
+    except Exception as exc:
+        # Logujemy wyłącznie klasę wyjątku i nazwę pliku/repozytorium (nigdy wartość HF_TOKEN).
+        logger.warning(
+            "Nie udało się pobrać artefaktu '%s' z Hugging Face Hub (%s): %s",
+            filename,
+            resolved_repo,
+            type(exc).__name__,
+        )
+        return None
+
+
+def classify_risk_level(
+    malignant_prob: float,
+    threshold: float = DEFAULT_MALIGNANT_THRESHOLD,
+) -> Tuple[str, str]:
+    """Mapuje prawdopodobieństwo złośliwości na trójstopniowy komunikat triage klinicznego."""
+    prob = float(malignant_prob)
+    low_cut = max(float(threshold), 0.01)
+    high_cut = max(0.25, low_cut * 5.0)
+    if prob >= high_cut:
+        return "WYSOKIE RYZYKO", "Pilna ocena dermatoskopowa / rozważenie biopsji"
+    if prob >= low_cut:
+        return "PODWYŻSZONE RYZYKO", "Zalecana pogłębiona weryfikacja dermatoskopowa"
+    return "NISKIE RYZYKO", "Obraz sugeruje zmianę łagodną — standardowa obserwacja"
+
+
+def format_clinical_summary_markdown(
+    result: PredictionResult,
+    metadata: ClinicalMetadata,
+) -> str:
+    """Buduje zwięzłą, spójną klinicznie kartę podsumowania wyniku dla lekarza w formacie Markdown."""
+    level, recommendation = classify_risk_level(
+        result.malignant_raw_probability,
+        threshold=result.malignant_threshold,
+    )
+    badge = {
+        "WYSOKIE RYZYKO": "🔴",
+        "PODWYŻSZONE RYZYKO": "🟡",
+        "NISKIE RYZYKO": "🟢",
+    }.get(level, "⚪")
+
+    age_str = "brak danych" if metadata.normalized_age() is None else f"{metadata.normalized_age():.0f} lat"
+    norm_sex = metadata.normalized_sex()
+    sex_str = SEX_DISPLAY_PL.get(norm_sex, norm_sex) if norm_sex else "brak danych"
+    norm_site = metadata.normalized_site()
+    site_str = SITE_DISPLAY_PL.get(norm_site, norm_site) if norm_site else "brak danych"
+    diam_str = f"{metadata.normalized_diameter():.1f} mm"
+
+    fusion_source = (
+        "Late Fusion (`.joblib`)"
+        if result.used_meta_classifier
+        else "Demonstracyjna fuzja heurystyczna (brak `.joblib`)"
+    )
+    cal_note = "tak" if result.prior_calibration_applied else "nie"
+
+    lines = [
+        f"### {badge} Poziom ryzyka onkologicznego: **{level}**",
+        "",
+        f"- **Rekomendacja pomocnicza:** {recommendation}",
+        f"- **Dominująca klasa a posteriori (Fuzja):** **{result.top_display_label}** (`{result.top_probability * 100:.1f}%`)",
+        f"- **Łączne ryzyko nowotworu złośliwego (MEL + BCC + SCC):** "
+        f"**`{result.malignant_raw_probability * 100:.2f}%`** "
+        f"(próg alarmowy ISIC 2024: `{result.malignant_threshold * 100:.1f}%`, "
+        f"samo CNN: `{result.malignant_cnn_probability * 100:.2f}%`)",
+    ]
+
+    if result.prior_calibration_applied and result.calibrated_top_display_label:
+        lines.append(
+            f"- **Wskazanie po korekcie priora MCC (Optuna `scale={result.prior_scale_used:.4f}`):** "
+            f"`{result.calibrated_top_display_label}` "
+            f"(ważony indeks decyzyjny: `{result.calibrated_top_score * 100:.1f}%` — "
+            "korekta niezbalansowania pod klasy mniejszościowe, nie prawdopodobieństwo kliniczne)"
+        )
+
+    lines.extend(
+        [
+            f"- **Profil pacjenta:** wiek `{age_str}`, płeć `{sex_str}`, średnica `{diam_str}`, "
+            f"lokalizacja `{site_str}`, liczba zmian pacjenta: `{max(1, int(metadata.patient_lesion_count))}`",
+            f"- **Aktywny potok:** `{result.architecture}` + {fusion_source} "
+            f"(kalibracja klasy dominującej: `{cal_note}`)",
+            f"- **Mapa Grad-CAM dla klasy:** `{result.gradcam_target_label}`",
+        ]
+    )
+
+    if result.is_demo_mode:
+        demo_header = (
+            "> ⚠️ **Tryb częściowy (brak części artefaktów):** "
+            if (result.cnn_is_demo != result.meta_is_demo)
+            else "> ⚠️ **Tryb demonstracyjny:** "
+        )
+        lines.extend(
+            [
+                "",
+                demo_header
+                + "nie wykryto pełnego zestawu wag wytrenowanych na ISIC 2024 — "
+                "wyniki służą weryfikacji interfejsu i działania potoku XAI.",
+            ]
+        )
+
+    if result.warnings:
+        lines.append("")
+        lines.append("> ℹ️ **Uwagi potoku wnioskowania:**")
+        for note in result.warnings:
+            lines.append(f"> - {note}")
+
+    return "\n".join(lines)
 
 
 def load_canonical_class_names(
@@ -549,7 +744,12 @@ class DiagnosticInferenceEngine:
         self.class_names = load_canonical_class_names(class_weights_path)
         self.display_labels = [format_display_label(name) for name in self.class_names]
 
-        self.calibration = CalibrationConfig()
+        resolved_optuna_path = discover_optuna_params_path(
+            architecture=self.architecture,
+            models_dir=self.models_dir,
+            explicit_path=optuna_params_path,
+        )
+        self.calibration = load_calibration_config(resolved_optuna_path)
         self.transform = get_pad_to_16_transforms(
             max_size=self.img_size,
             pad_divisor=16,
@@ -563,14 +763,39 @@ class DiagnosticInferenceEngine:
             models_dir=self.models_dir,
             explicit_path=weights_path,
         )
-
+        if self.cnn_weights_path is None:
+            hub_filename = (
+                "DenseNet-121_fold0.pth"
+                if self.architecture == "densenet121"
+                else "EfficientNet-B4_fold0.pth"
+            )
+            self.cnn_weights_path = resolve_hf_hub_artifact(
+                filename=hub_filename,
+                repo_id=self.hf_repo_id,
+            )
 
         self.meta_model_path: Optional[Path] = discover_meta_classifier(
             architecture=self.architecture,
             models_dir=self.models_dir,
             explicit_path=meta_model_path,
         )
-
+        if self.meta_model_path is None:
+            hub_meta_candidates = (
+                ("meta_classifier_best.joblib",)
+                if self.architecture == "densenet121"
+                else (
+                    "efficientnet_b4/late_fusion/meta_classifier_best.joblib",
+                    "meta_classifier_efficientnet_b4.joblib",
+                )
+            )
+            for hub_meta_name in hub_meta_candidates:
+                candidate_path = resolve_hf_hub_artifact(
+                    filename=hub_meta_name,
+                    repo_id=self.hf_repo_id,
+                )
+                if candidate_path is not None:
+                    self.meta_model_path = candidate_path
+                    break
 
         self.warnings: List[str] = []
         self.cnn_is_demo: bool = False
@@ -754,7 +979,17 @@ class DiagnosticInferenceEngine:
 
             prior_applied = False
             prior_adjusted_probs = raw_fusion_probs.copy()
-
+            if (
+                apply_prior_calibration
+                and used_meta
+                and self.calibration.majority_prior_scale != 1.0
+            ):
+                prior_adjusted_probs = apply_majority_prior_scale(
+                    raw_fusion_probs.reshape(1, -1),
+                    scale=self.calibration.majority_prior_scale,
+                    majority_class=self.calibration.majority_class_idx,
+                )[0]
+                prior_applied = True
 
             decision_probs = prior_adjusted_probs if prior_applied else raw_fusion_probs
             target_idx = self._resolve_gradcam_target_index(decision_probs, gradcam_target)
@@ -776,7 +1011,10 @@ class DiagnosticInferenceEngine:
         mal_indices = [i for i, name in enumerate(self.class_names) if is_malignant_class(name)]
         malignant_raw_prob = float(np.clip(sum(raw_fusion_probs[i] for i in mal_indices), 0.0, 1.0))
         malignant_cnn_prob = float(np.clip(sum(cnn_probs[i] for i in mal_indices), 0.0, 1.0))
-        risk_level = "WYSOKIE RYZYKO" if malignant_raw_prob >= 0.25 else ("PODWYŻSZONE RYZYKO" if malignant_raw_prob >= self.calibration.malignant_threshold else "NISKIE RYZYKO")
+        risk_level, _ = classify_risk_level(
+            malignant_raw_prob,
+            threshold=self.calibration.malignant_threshold,
+        )
 
         cnn_prob_dict = {
             self.display_labels[i]: float(cnn_probs[i]) for i in range(len(self.class_names))
