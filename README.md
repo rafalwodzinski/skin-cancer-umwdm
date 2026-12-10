@@ -345,6 +345,27 @@ python -m src.models.extract_features \
 python -m src.models.extract_features --mock --output-path models/oof_densenet121_mock.parquet
 ```
 
+### Grad-CAM i ręczna analiza błędów (`gradcam_analysis.py`)
+
+Po pobraniu lub wytrenowaniu wag oraz wygenerowaniu pliku OOF można utworzyć siatki
+poprawnych i błędnych diagnoz:
+
+```bash
+python -m src.models.gradcam_analysis \
+    --weights models/densenet121.pth \
+    --metadata data/processed/splits_metadata.csv \
+    --oof models/oof_densenet121_fold_0.parquet \
+    --images-dir data/raw/ISIC_2024_Training_Input \
+    --architecture densenet121 \
+    --img-size 160
+```
+
+Dla EfficientNet-B4 użyj `--architecture efficientnet_b4` i odpowiadającego checkpointu
+`models/efficientnet_b4/efficientnet_b4.pth` (lub foldowego
+`models/efficientnet_b4/EfficientNet-B4_fold_0.pth`).
+Skrypt zapisuje `figures/xai/gradcam_correct.png`, `figures/xai/gradcam_errors.png` oraz
+aktualizuje szkic `reports/error_analysis.md`. Priorytetem siatki błędów są False Negatives MEL.
+
 ### Krok 4: Porównanie Feature Fusion (Raw 1024 vs `PCA(16)`) i Late Fusion (`feature_fusion.py`)
 
 Skrypt porównuje bezpośrednią konkatenację surowych 1024 cech CNN z metadanymi klinicznymi (ilustracja klątwy wymiarowości), redukcję `PCA(n_components=16)` w `ColumnTransformer` oraz Late Fusion na prawdopodobieństwach OOF dla klasyfikatorów **SVC** i **Random Forest** (walidacja `StratifiedGroupKFold` po `patient_id`):
