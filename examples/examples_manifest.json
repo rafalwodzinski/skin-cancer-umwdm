@@ -1,0 +1,46 @@
+[
+  {
+    "case_id": "case_01_high_risk_mel",
+    "title": "Przypadek 1 — Asymetryczna zmiana barwnikowa (wysokie ryzyko ABCDE)",
+    "filename": "patient_01_asymmetric_pigmented.png",
+    "age_approx": 68.0,
+    "clin_size_long_diam_mm": 11.5,
+    "sex": "male",
+    "anatom_site_general": "posterior torso",
+    "patient_lesion_count": 6,
+    "clinical_note": "Asymetria, nieregularne brzegi i wielobarwność — profil typowy dla podejrzenia czerniaka (MEL)."
+  },
+  {
+    "case_id": "case_02_head_neck_bcc",
+    "title": "Przypadek 2 — Zmiana guzkowa głowy/szyi (podejrzenie BCC)",
+    "filename": "patient_02_nodular_head_neck.png",
+    "age_approx": 74.0,
+    "clin_size_long_diam_mm": 7.2,
+    "sex": "male",
+    "anatom_site_general": "head/neck",
+    "patient_lesion_count": 3,
+    "clinical_note": "Pacjent w starszym wieku, lokalizacja eksponowana na UV (head/neck) — istotny czynnik ryzyka BCC wg SHAP."
+  },
+  {
+    "case_id": "case_03_benign_nevus",
+    "title": "Przypadek 3 — Symetryczne znamię łagodne (niskie ryzyko)",
+    "filename": "patient_03_symmetric_nevus.png",
+    "age_approx": 32.0,
+    "clin_size_long_diam_mm": 3.4,
+    "sex": "female",
+    "anatom_site_general": "lower extremity",
+    "patient_lesion_count": 2,
+    "clinical_note": "Niewielkie, regularne i jednorodne kolorystycznie znamię u młodszej pacjentki."
+  },
+  {
+    "case_id": "case_04_keratosis_like",
+    "title": "Przypadek 4 — Zmiana naskórkowa tułowia (diagnostyka różnicowa)",
+    "filename": "patient_04_epidermal_plaque.png",
+    "age_approx": 61.0,
+    "clin_size_long_diam_mm": 6.0,
+    "sex": "female",
+    "anatom_site_general": "anterior torso",
+    "patient_lesion_count": 4,
+    "clinical_note": "Zmiana o cechach rogowacenia — diagnostyka różnicowa pomiędzy zmianą łagodną a rakiem kolczystokomórkowym (SCC)."
+  }
+]
