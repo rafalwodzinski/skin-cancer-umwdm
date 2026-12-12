@@ -347,24 +347,28 @@ python -m src.models.extract_features --mock --output-path models/oof_densenet12
 
 ### Grad-CAM i ręczna analiza błędów (`gradcam_analysis.py`)
 
-Po pobraniu lub wytrenowaniu wag oraz wygenerowaniu pliku OOF można utworzyć siatki
-poprawnych i błędnych diagnoz:
+Po pobraniu lub wytrenowaniu wag oraz wygenerowaniu 5-foldowego pliku OOF można utworzyć
+czytelne, ściśle bezwyciekowe (per-fold Out-Of-Fold) siatki poprawnych i błędnych diagnoz:
 
 ```bash
 python -m src.models.gradcam_analysis \
-    --weights models/densenet121.pth \
+    --weights-dir models \
     --metadata data/processed/splits_metadata.csv \
-    --oof models/oof_densenet121_fold_0.parquet \
+    --oof data/processed/oof_densenet121_all_folds.parquet \
     --images-dir data/raw/ISIC_2024_Training_Input \
     --architecture densenet121 \
-    --img-size 160
+    --img-size 160 \
+    --device mps
 ```
 
-Dla EfficientNet-B4 użyj `--architecture efficientnet_b4` i odpowiadającego checkpointu
-`models/efficientnet_b4/efficientnet_b4.pth` (lub foldowego
-`models/efficientnet_b4/EfficientNet-B4_fold_0.pth`).
-Skrypt zapisuje `figures/xai/gradcam_correct.png`, `figures/xai/gradcam_errors.png` oraz
-aktualizuje szkic `reports/error_analysis.md`. Priorytetem siatki błędów są False Negatives MEL.
+Parametr `--weights-dir models` automatycznie dobiera właściwy checkpoint `DenseNet-121_fold{k}.pth`
+dla każdego obrazu z foldu `k` (zero data leakage). Dla pojedynczego foldu użyj pary
+`--weights models/DenseNet-121_fold0.pth --oof models/oof_densenet121_fold_0.parquet`.
+Dla EfficientNet-B4 użyj `--architecture efficientnet_b4 --weights-dir models/efficientnet_b4`
+(automatycznie wykrywa `models/efficientnet_b4/fold_{k}/EfficientNet-B4_fold{k}.pth`).
+Skrypt zapisuje `figures/xai/gradcam_correct.png` (1 wiersz = 1 klasa), `figures/xai/gradcam_errors.png`
+(20 par `Oryginał | Grad-CAM` z priorytetem `FN_MEL`) oraz raport `reports/error_analysis.md`
+(flaga `--skip-report` pozwala odświeżyć same grafiki bez nadpisywania ręcznych wniosków).
 
 ### Krok 4: Porównanie Feature Fusion (Raw 1024 vs `PCA(16)`) i Late Fusion (`feature_fusion.py`)
 
