@@ -440,6 +440,20 @@ python -m src.models.efficientnet_b4 \
 
 Skrypt trenuje EfficientNet-B4 dla foldów 0–4, zapisuje checkpointy, logi CSV, predykcje JSON i embeddingi/prawdopodobieństwa OOF. Łączy OOF i uruchamia istniejący pipeline Late Fusion/Optuna na predykcjach EfficientNet. Wymaga pięciu predykcji DenseNet i wspólnych foldów, a nie uruchamia treningu podczas testów. Wyniki porównawcze zapisuje w `reports/architecture_comparison.csv` i `reports/architecture_comparison.md`; checkpointy i logi EfficientNet trafiają pod `models/efficientnet_b4/fold_{k}/`.
 
+### Krok 8: Ewaluacja Zero-Shot na zdjęciach ze smartfonów — PAD-UFES-20 (`pad_ufes_eval.py`)
+
+Skrypt ocenia bez douczania (*zero-shot*) 5-foldowe zespoły `DenseNet-121` i `EfficientNet-B4` wytrenowane na ISIC 2024 na zewnętrznym zbiorze 2 298 zdjęć klinicznych ze smartfonów **PAD-UFES-20** (ilościowa analiza *Covariate / Domain Shift* do sekcji „Ograniczenia Modelu”):
+
+```bash
+# 1. Pobranie PAD-UFES-20 (jednorazowo):
+python src/data/download_data.py --preset pad_ufes_20
+
+# 2. Uruchomienie ewaluacji zero-shot (5-fold ensemble na MPS/CUDA/CPU):
+python -m src.models.pad_ufes_eval --device mps --num-workers 6
+```
+
+Wyniki zapisywane są w `reports/pad_ufes_20_domain_shift.md`, `reports/pad_ufes_20_metrics.csv` oraz na wykresie 300 DPI `figures/pad_ufes_20_domain_shift.png`.
+
 ### Dostępne parametry CLI (`train.py --help`):
 
 | Parametr | Typ | Wartość domyślna | Opis |
