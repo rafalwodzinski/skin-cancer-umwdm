@@ -266,6 +266,7 @@ def evaluate_modalities_benchmark(
     max_majority_ratio: Optional[float] = 5.0,
     seed: int = 42,
     verbose: bool = True,
+    cnn_baseline_name: str = "DenseNet-121 Softmax (OOF)",
 ) -> List[ModalityEvaluationResult]:
     """
     Ewaluuje wszystkie 3 modalności („Tylko obraz”, „Tylko klinika”, „Fuzja”)
@@ -287,7 +288,7 @@ def evaluate_modalities_benchmark(
         ModalityEvaluationResult(
             modality_key="image_only",
             modality_label="Tylko obraz",
-            classifier_name="DenseNet-121 Softmax (OOF)",
+            classifier_name=cnn_baseline_name,
             n_input_features=len(prob_cols),
             metrics=cnn_metrics,
             fit_predict_time_s=0.0,
@@ -300,7 +301,7 @@ def evaluate_modalities_benchmark(
     )
     if verbose:
         print(
-            f"[Tylko obraz] DenseNet-121 Softmax (OOF) | "
+            f"[Tylko obraz] {cnn_baseline_name} | "
             f"MCC: {cnn_metrics['mcc']:.4f} | F1: {cnn_metrics['f1_macro']:.4f} | "
             f"ROC-AUC: {cnn_metrics['roc_auc_ovr']:.4f} | pAUC@80: {cnn_mal['malignant_pauc_80_tpr']:.4f} | "
             f"MEL: {cnn_metrics['sensitivity_MEL']:.4f}"
@@ -1164,6 +1165,14 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Path]:
         include_gbdt=not args.no_gbdt,
     )
 
+    oof_stem_lower = oof_path.stem.lower()
+    if "efficientnet" in oof_stem_lower:
+        cnn_baseline_name = "EfficientNet-B4 Softmax (OOF)"
+    elif "densenet" in oof_stem_lower:
+        cnn_baseline_name = "DenseNet-121 Softmax (OOF)"
+    else:
+        cnn_baseline_name = "CNN Softmax (OOF)"
+
     baseline_results = evaluate_modalities_benchmark(
         df=merged_df,
         prob_cols=prob_cols,
@@ -1175,6 +1184,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Path]:
         max_majority_ratio=max_maj_ratio,
         seed=args.seed,
         verbose=True,
+        cnn_baseline_name=cnn_baseline_name,
     )
 
     if args.optimize_model.strip().lower() == "auto":

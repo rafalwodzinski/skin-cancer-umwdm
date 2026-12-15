@@ -1,28 +1,56 @@
 {
-  "optimized_model": "Random Forest",
+  "optimized_model": "HistGradientBoosting",
   "target_metric": "mcc",
-  "best_trial_number": 34,
-  "best_score": 0.08707474500183053,
-  "n_trials": 50,
-  "optimization_time_s": 201.60552204100532,
+  "best_trial_number": 4,
+  "best_score": 0.1432971107942571,
+  "n_trials": 20,
+  "optimization_time_s": 1201.3401766250026,
   "best_params": {
-    "n_estimators": 350,
-    "max_depth": 17,
-    "min_samples_leaf": 7,
-    "min_samples_split": 12,
-    "max_features": 0.5,
-    "class_weight": "balanced_subsample",
-    "max_majority_ratio": 17.535608583001384
+    "max_iter": 200,
+    "max_depth": 3,
+    "min_samples_leaf": 61,
+    "l2_regularization": 6.504020089889653,
+    "learning_rate": 0.04166863122305895
   },
   "best_cv_metrics": {
-    "accuracy": 0.9411663850666799,
-    "sensitivity_macro": 0.3514833082572241,
-    "specificity_macro": 0.9316717570379095,
-    "sensitivity_MEL": 0.2222222222222222,
-    "f1_macro": 0.1574059667519771,
-    "mcc": 0.08707474500183053,
-    "roc_auc_ovr": 0.8999649787231397,
-    "pr_auc_macro": 0.150883417379668
+    "accuracy": 0.9975279469802298,
+    "sensitivity_macro": 0.14285669642020074,
+    "specificity_macro": 0.8571424117317716,
+    "sensitivity_MEL": 0.0,
+    "f1_macro": 0.1426803491196987,
+    "mcc": -4.6947960225506993e-05,
+    "roc_auc_ovr": 0.9474731500566062,
+    "pr_auc_macro": 0.17855811211351919
   },
-  "fit_samples_final_model": 14680
+  "best_malignant_metrics": {
+    "malignant_roc_auc": 0.9507710244213962,
+    "malignant_pr_auc": 0.1010806480094703,
+    "malignant_pauc_80_tpr": 0.15865604236476746,
+    "malignant_best_mcc": 0.1967090527790186,
+    "malignant_best_threshold": 0.03
+  },
+  "best_biopsied_metrics": {
+    "accuracy": 0.5883838383838383,
+    "sensitivity_macro": 0.38971503885368847,
+    "specificity_macro": 0.8986522168809928,
+    "sensitivity_MEL": 0.29365079365079366,
+    "f1_macro": 0.38939952717071075,
+    "mcc": 0.4025466991464863,
+    "roc_auc_ovr": 0.7665267956435784,
+    "pr_auc_macro": 0.39784298797044243,
+    "n_samples": 792.0
+  },
+  "majority_prior_scale_median": 0.023892186984383144,
+  "majority_class_idx": 0,
+  "prior_calibrated_cv_metrics": {
+    "accuracy": 0.9863585069173841,
+    "sensitivity_macro": 0.30329122351121063,
+    "specificity_macro": 0.9151020481526314,
+    "sensitivity_MEL": 0.16666666666666666,
+    "f1_macro": 0.20409204274658102,
+    "mcc": 0.1432971107942571,
+    "roc_auc_ovr": 0.9474731500566062,
+    "pr_auc_macro": 0.17855811211351919
+  },
+  "fit_samples_final_model": 320786
 }

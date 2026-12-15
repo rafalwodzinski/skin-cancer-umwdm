@@ -13,6 +13,26 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(PROJECT_ROOT / ".env")
 
 
+# Gotowe presety zbiorów danych wspieranych przez projekt (Kaggle API)
+DATASET_PRESETS: dict[str, dict[str, str]] = {
+    "isic2024": {
+        "dataset": "rafalwodzinski/isic2024",
+        "target_dir": "data/raw",
+        "description": "Główny zbiór treningowy ISIC 2024 3D-TBP (obrazy + metadane).",
+    },
+    "isic2018_task1": {
+        "dataset": "tschandl/isic2018-challenge-task1-data-segmentation",
+        "target_dir": "data/raw/isic2018_task1",
+        "description": "Zbiór segmentacyjny ISIC 2018 Task 1 (2 594 obrazy + maski ground truth do U-Net).",
+    },
+    "pad_ufes_20": {
+        "dataset": "mahdavi1202/skin-cancer",
+        "target_dir": "data/raw/pad_ufes_20",
+        "description": "Zbiór klinicznych zdjęć ze smartfonów PAD-UFES-20 (walidacja zewnętrzna).",
+    },
+}
+
+
 # Znane ścieżki plików CSV w zbiorze ISIC 2024 (pozwalają uniknąć stronicowania po >400 tys. obrazów)
 DEFAULT_METADATA_CSV_CANDIDATES = (
     "ISIC_2024_Training_GroundTruth.csv",
@@ -161,19 +181,49 @@ def _download_metadata_csvs(api, dataset: str, target_path: Path, force: bool) -
     return downloaded
 
 
+def resolve_dataset_preset(
+    preset: str | None,
+    dataset: str | None = None,
+    download_dir: str | None = None,
+) -> tuple[str, str]:
+    """Rozwiązuje preset (`isic2024`, `isic2018_task1`, `pad_ufes_20`) na parę `(dataset, target_dir)`."""
+    if preset is not None:
+        key = preset.strip().lower()
+        if key not in DATASET_PRESETS:
+            raise ValueError(
+                f"Nieznany preset '{preset}'. Dostępne presety: {sorted(DATASET_PRESETS)}."
+            )
+        cfg = DATASET_PRESETS[key]
+        resolved_dataset = dataset or (
+            os.getenv("KAGGLE_RAW_DATASET", cfg["dataset"]) if key == "isic2024" else cfg["dataset"]
+        )
+        resolved_dir = download_dir or cfg["target_dir"]
+        return resolved_dataset, resolved_dir
+
+    resolved_dataset = dataset or os.getenv("KAGGLE_RAW_DATASET", "rafalwodzinski/isic2024")
+    resolved_dir = download_dir or "data/raw"
+    return resolved_dataset, resolved_dir
+
+
 def download_raw_data(
     dataset: str | None = None,
-    download_dir: str = "data/raw",
+    download_dir: str | None = None,
     force: bool = False,
     metadata_only: bool = False,
+    preset: str | None = None,
 ) -> Path:
     """
-    Pobiera surowe obrazy i/lub metadane ISIC 2024 z prywatnego zbioru Kaggle.
-    Zapisuje pobrane pliki w folderze korzenia projektu (domyślnie: data/raw/).
+    Pobiera surowe obrazy i/lub metadane z Kaggle API (`isic2024`, `isic2018_task1`, `pad_ufes_20`).
+    Zapisuje pobrane pliki w odpowiednim podkatalogu w korzeniu projektu (domyślnie: data/raw/).
 
     Gdy `metadata_only=True`, pobiera wyłącznie pliki `.csv` bez obrazów.
     """
-    target_path = Path(download_dir)
+    resolved_dataset, resolved_dir = resolve_dataset_preset(
+        preset=preset,
+        dataset=dataset,
+        download_dir=download_dir,
+    )
+    target_path = Path(resolved_dir)
     if not target_path.is_absolute():
         target_path = (PROJECT_ROOT / target_path).resolve()
 
@@ -186,18 +236,15 @@ def download_raw_data(
         print("[INFO] Użyj argumentu force=True (lub flagi --force w CLI), aby wymusić ponowne pobranie.")
         return target_path
 
-    if not dataset:
-        dataset = os.getenv("KAGGLE_RAW_DATASET", "rafalwodzinski/isic2024")
-
-    print(f"[INFO] Inicjalizacja pobierania surowych danych ze zbioru '{dataset}' do: {target_path}")
+    print(f"[INFO] Inicjalizacja pobierania surowych danych ze zbioru '{resolved_dataset}' do: {target_path}")
     api = init_kaggle_api()
 
     if metadata_only:
-        downloaded = _download_metadata_csvs(api, dataset, target_path, force=force)
+        downloaded = _download_metadata_csvs(api, resolved_dataset, target_path, force=force)
         print(f"[INFO] Tryb metadata-only: pobrano {len(downloaded)} plików .csv: {downloaded}")
     else:
         api.dataset_download_cli(
-            dataset=dataset,
+            dataset=resolved_dataset,
             path=str(target_path),
             unzip=True,
             force=force,
@@ -209,19 +256,26 @@ def download_raw_data(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Pobieranie surowych danych ISIC 2024 z Kaggle API do katalogu data/raw/."
+        description="Pobieranie surowych danych (ISIC 2024, ISIC 2018 Task 1, PAD-UFES-20) z Kaggle API."
+    )
+    parser.add_argument(
+        "--preset",
+        type=str,
+        choices=sorted(DATASET_PRESETS.keys()),
+        default=None,
+        help="Gotowy preset zbioru: 'isic2024' (domyślny), 'isic2018_task1' (maski U-Net) lub 'pad_ufes_20' (zdjęcia z telefonu).",
     )
     parser.add_argument(
         "--dataset",
         type=str,
         default=None,
-        help="Identyfikator zbioru na Kaggle (domyślnie z KAGGLE_RAW_DATASET w .env)",
+        help="Własny identyfikator zbioru na Kaggle (nadpisuje --preset / KAGGLE_RAW_DATASET).",
     )
     parser.add_argument(
         "--target-dir",
         type=str,
-        default="data/raw",
-        help="Ścieżka docelowa pobierania (domyślnie: data/raw/ w korzeniu projektu)",
+        default=None,
+        help="Ścieżka docelowa pobierania (domyślnie dobrana wg --preset: data/raw/, data/raw/isic2018_task1/ lub data/raw/pad_ufes_20/).",
     )
     parser.add_argument(
         "--force",
@@ -241,6 +295,7 @@ def main():
             download_dir=args.target_dir,
             force=args.force,
             metadata_only=args.metadata_only,
+            preset=args.preset,
         )
     except Exception as e:
         print(f"[BŁĄD] {e}", file=sys.stderr)

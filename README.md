@@ -173,14 +173,20 @@ Repozytorium GitHub nie przechowuje dużych plików binarnych (obrazów, plików
 > - **Surowe obrazy (`download_data.py`) pobierają TYLKO osoby trenujące sieci konwolucyjne / wizyjne na mocnym sprzęcie.**
 > - **Reszta zespołu NIE pobiera surowych danych! Wszyscy pozostali członkowie zespołu korzystają wyłącznie ze współdzielonych wag modeli i wyekstrahowanych cech przy użyciu `src/utils/artifact_sync.py`.**
 
-### 1. Pobieranie surowych danych ISIC 2024 (Tylko trening wizyjny)
+### 1. Pobieranie surowych danych z Kaggle API (`download_data.py`)
 
 ```bash
-# Bezpieczne pobranie surowych danych do data/raw/ w korzeniu projektu:
+# Główny zbiór treningowy ISIC 2024 (do data/raw/):
 python src/data/download_data.py
 
-# Pobranie wyłącznie plików metadanych (.csv) bez obrazów (np. do EDA):
+# Pobranie wyłącznie plików metadanych (.csv) ISIC 2024 bez obrazów (np. do EDA):
 python src/data/download_data.py --metadata-only
+
+# Zbiór segmentacyjny ISIC 2018 Task 1 (2 594 obrazy + maski ground truth do U-Net -> data/raw/isic2018_task1/):
+python src/data/download_data.py --preset isic2018_task1
+
+# Zbiór klinicznych zdjęć ze smartfonów PAD-UFES-20 (walidacja zewnętrzna -> data/raw/pad_ufes_20/):
+python src/data/download_data.py --preset pad_ufes_20
 
 # Wymuszenie ponownego pobrania nawet jeśli dane już istnieją:
 python src/data/download_data.py --force
@@ -298,17 +304,18 @@ oryginalnych i wymaskowanych. Testowy split nie bierze udziału w treningu ani w
 porównaniu CV.
 
 Do treningu U-Net potrzebne są obrazy **oraz prawdziwe maski referencyjne** z
-datasetu segmentacyjnego, np. ISIC 2018 Task 1. Repozytorium nie pobiera tych
-plików automatycznie. Nazwy obrazów i masek muszą mieć wspólny identyfikator;
-obsługiwane są m.in. maski `ISIC_..._segmentation.png`.
+datasetu segmentacyjnego **ISIC 2018 Task 1** (pobierane komendą `python src/data/download_data.py --preset isic2018_task1`).
+Nazwy obrazów i masek muszą mieć wspólny identyfikator; obsługiwane są m.in. maski `ISIC_..._segmentation.png`.
 
 ```bash
 python -m src.models.unet_segmentation \
     --metadata-path data/processed/splits_metadata.csv \
     --images-dir data/raw/ISIC_2024_Training_Input \
-    --segmentation-images-dir data/raw/ISIC_2018_Task1-2_Training_Input \
-    --segmentation-masks-dir data/raw/ISIC_2018_Task1_Training_GroundTruth \
+    --segmentation-images-dir data/raw/isic2018_task1/ISIC2018_Task1-2_Training_Input \
+    --segmentation-masks-dir data/raw/isic2018_task1/ISIC2018_Task1_Training_GroundTruth \
     --baseline-dir models \
+    --img-size 160 \
+    --unet-batch-size 64 \
     --device mps
 ```
 
@@ -337,6 +344,31 @@ python -m src.models.extract_features \
 # Wygenerowanie pliku mock .parquet (odblokowuje pracę nad Late Fusion i XAI przed treningiem GPU):
 python -m src.models.extract_features --mock --output-path models/oof_densenet121_mock.parquet
 ```
+
+### Grad-CAM i ręczna analiza błędów (`gradcam_analysis.py`)
+
+Po pobraniu lub wytrenowaniu wag oraz wygenerowaniu 5-foldowego pliku OOF można utworzyć
+czytelne, ściśle bezwyciekowe (per-fold Out-Of-Fold) siatki poprawnych i błędnych diagnoz:
+
+```bash
+python -m src.models.gradcam_analysis \
+    --weights-dir models \
+    --metadata data/processed/splits_metadata.csv \
+    --oof data/processed/oof_densenet121_all_folds.parquet \
+    --images-dir data/raw/ISIC_2024_Training_Input \
+    --architecture densenet121 \
+    --img-size 160 \
+    --device mps
+```
+
+Parametr `--weights-dir models` automatycznie dobiera właściwy checkpoint `DenseNet-121_fold{k}.pth`
+dla każdego obrazu z foldu `k` (zero data leakage). Dla pojedynczego foldu użyj pary
+`--weights models/DenseNet-121_fold0.pth --oof models/oof_densenet121_fold_0.parquet`.
+Dla EfficientNet-B4 użyj `--architecture efficientnet_b4 --weights-dir models/efficientnet_b4`
+(automatycznie wykrywa `models/efficientnet_b4/fold_{k}/EfficientNet-B4_fold{k}.pth`).
+Skrypt zapisuje `figures/xai/gradcam_correct.png` (1 wiersz = 1 klasa), `figures/xai/gradcam_errors.png`
+(20 par `Oryginał | Grad-CAM` z priorytetem `FN_MEL`) oraz raport `reports/error_analysis.md`
+(flaga `--skip-report` pozwala odświeżyć same grafiki bez nadpisywania ręcznych wniosków).
 
 ### Krok 4: Porównanie Feature Fusion (Raw 1024 vs `PCA(16)`) i Late Fusion (`feature_fusion.py`)
 
@@ -407,6 +439,20 @@ python -m src.models.efficientnet_b4 \
 ```
 
 Skrypt trenuje EfficientNet-B4 dla foldów 0–4, zapisuje checkpointy, logi CSV, predykcje JSON i embeddingi/prawdopodobieństwa OOF. Łączy OOF i uruchamia istniejący pipeline Late Fusion/Optuna na predykcjach EfficientNet. Wymaga pięciu predykcji DenseNet i wspólnych foldów, a nie uruchamia treningu podczas testów. Wyniki porównawcze zapisuje w `reports/architecture_comparison.csv` i `reports/architecture_comparison.md`; checkpointy i logi EfficientNet trafiają pod `models/efficientnet_b4/fold_{k}/`.
+
+### Krok 8: Ewaluacja Zero-Shot na zdjęciach ze smartfonów — PAD-UFES-20 (`pad_ufes_eval.py`)
+
+Skrypt ocenia bez douczania (*zero-shot*) 5-foldowe zespoły `DenseNet-121` i `EfficientNet-B4` wytrenowane na ISIC 2024 na zewnętrznym zbiorze 2 298 zdjęć klinicznych ze smartfonów **PAD-UFES-20** (ilościowa analiza *Covariate / Domain Shift* do sekcji „Ograniczenia Modelu”):
+
+```bash
+# 1. Pobranie PAD-UFES-20 (jednorazowo):
+python src/data/download_data.py --preset pad_ufes_20
+
+# 2. Uruchomienie ewaluacji zero-shot (5-fold ensemble na MPS/CUDA/CPU):
+python -m src.models.pad_ufes_eval --device mps --num-workers 6
+```
+
+Wyniki zapisywane są w `reports/pad_ufes_20_domain_shift.md`, `reports/pad_ufes_20_metrics.csv` oraz na wykresie 300 DPI `figures/pad_ufes_20_domain_shift.png`.
 
 ### Dostępne parametry CLI (`train.py --help`):
 
