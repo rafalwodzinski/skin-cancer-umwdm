@@ -57,7 +57,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_IMG_SIZE: int = 160
 MIN_IMAGE_DIM: int = 16
 DEFAULT_OPTUNA_PARAMS_PATH: Path = PROJECT_ROOT / "reports" / "optuna_best_params.json"
-DEFAULT_MALIGNANT_THRESHOLD: float = 0.05
+DEFAULT_MALIGNANT_THRESHOLD: float = 0.03
 SUPPORTED_ARCHITECTURES: Tuple[str, ...] = ("densenet121", "efficientnet_b4")
 
 DEFAULT_ISIC2024_IDDX2_CLASSES: Tuple[str, ...] = (

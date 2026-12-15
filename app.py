@@ -280,22 +280,25 @@ MODEL_CARD_MARKDOWN = """
 ## Wyniki ewaluacji i ograniczenia kliniczne
 
 ### 1. Walidacja krzyżowa 5-fold CV (ISIC 2024, N = 320 786 OOF, bez przecieku pacjenta)
-| Modalność | Model | ROC-AUC (OvR) | PR-AUC (macro) | MCC | Czułość (macro) |
+| Modalność | Model | ROC-AUC (OvR) | Malignant ROC-AUC | pAUC@80%TPR (max 0.20) | MCC (skalibrowany) |
 |---|---|---:|---:|---:|---:|
-| **Tylko obraz** | DenseNet-121 Softmax (OOF) | 0.8741 | 0.1594 | 0.0891 | 0.3590 |
-| **Tylko klinika** | Random Forest | 0.7344 | 0.1442 | 0.0349 | 0.2751 |
-| **Late Fusion (Optuna)** | Random Forest (50 prób) | **0.9000** | **0.1509** | **0.0871** | **0.3515** |
+| **Tylko obraz** | DenseNet-121 Softmax | 0.8814 | 0.9104 | 0.1368 | 0.0903 |
+| **Tylko klinika** | HistGradientBoosting | 0.9400 | 0.9423 | 0.1520 | 0.1184 |
+| **Late Fusion (Optuna)** | HistGradientBoosting | **0.9475** | **0.9508** | **0.1587** | **0.1433** |
 
-> **Uwaga dotycząca rozszerzonego schematu cech Late Fusion (GBDT + 3D-TBP + Ugly Duckling):** potok wnioskowania automatycznie dopasowuje wektor wejściowy do wczytanego artefaktu `meta_classifier_best.joblib` oraz parametrów kalibracji z `reports/optuna_best_params.json`. W trybie formularza pojedynczej zmiany podawanych jest 5 podstawowych cech klinicznych, natomiast opcjonalne kolumny morfometryczne 3D-TBP (`tbp_lv_*`) są imputowane medianą populacyjną potoku (`SimpleImputer`), a z-score'y wewnątrzpacjenckie `*_pat_z` przyjmują wartość neutralną `0.0`.
+> **Uwaga dotycząca cech formularza pojedynczej zmiany:** pełny wynik `HistGradientBoosting` (`ROC-AUC = 0.9475`) uzyskano na 66 cechach obejmujących 32 cechy morfometryczne skanera 3D-TBP VECTRA WB360 (`tbp_lv_*`) oraz wewnątrzpacjenckie z-score'y *Ugly Duckling* (`*_pat_z`). W interaktywnym formularzu pojedynczego zdjęcia podawanych jest 5 podstawowych cech klinicznych, natomiast brakujące kolumny `tbp_lv_*` są imputowane medianą populacyjną potoku (`SimpleImputer`), a `*_pat_z` przyjmują wartość neutralną `0.0`.
 
-### 2. Ograniczenie kliniczne: przesunięcie domenowe (Domain Shift)
-- Modele są trenowane na standaryzowanych wycinkach dermatoskopowych/3D-TBP ze zbioru ISIC 2024. Zdjęcia wykonywane w niekontrolowanym oświetleniu (np. aparatem smartfona bez dermatoskopu) podlegają silnemu przesunięciu rozkładu cech i mogą prowadzić do obniżonej czułości oraz swoistości.
-- **Wniosek dla lekarza:** panel stanowi pomocniczy system wspomagania decyzji i nie zastępuje oceny dermatologicznej ani badania histopatologicznego.
+### 2. Ograniczenie kliniczne: Covariate / Domain Shift (zdjęcia ze smartfonów PAD-UFES-20, N = 2 298)
+- Przeniesienie *zero-shot* z dermatoskopii 3D-TBP (ISIC 2024) na zdjęcia ze smartfonów powoduje wyraźny spadek jakości:
+  - **DenseNet-121:** Malignant ROC-AUC spada z `0.9104` → `0.6546` (`Δ -0.2557`), `pAUC@80%TPR` z `0.1368` → `0.0376`.
+  - **EfficientNet-B4:** Malignant ROC-AUC spada z `0.8229` → `0.5655` (`Δ -0.2575`).
+- **Wniosek dla lekarza:** model należy traktować jako pomocniczy system przesiewowy zoptymalizowany pod obrazy dermatoskopowe zbliżone do ISIC 2024 — nie zastępuje oceny specjalisty ani badania histopatologicznego.
 
 ### 3. Ładowanie pełnych wag modeli (lokalnie i na Hugging Face Spaces)
 - **Lokalnie:** uruchom `python src/utils/artifact_sync.py --download` (pobiera `DenseNet-121_fold0.pth` oraz `meta_classifier_best.joblib` do katalogu `models/`; dla `EfficientNet-B4` oczekiwany jest dedykowany stacker w `models/efficientnet_b4/late_fusion/meta_classifier_best.joblib`).
 - **Hugging Face Spaces:** ustaw zmienną środowiskową `HF_MODEL_REPO_ID` (oraz opcjonalnie `HF_MODEL_REVISION` i sekret `HF_TOKEN` dla prywatnego repozytorium wag) wskazującą repozytorium modelu na HF Hub.
 """
+
 
 def build_demo(
     registry: Optional[EngineRegistry] = None,
