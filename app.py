@@ -628,7 +628,6 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         server_name=args.host,
         server_port=args.port,
         share=args.share,
-        theme=gr.themes.Soft(),
     )
 
 
