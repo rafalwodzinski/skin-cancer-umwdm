@@ -42,11 +42,12 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.data.dataset import NORM_MEAN, NORM_STD, get_pad_to_16_transforms
 from src.models.densenet import get_model
 from src.models.extract_features import sanitize_class_column_name
-from src.models.gui_gradcam_mocks import (
-    hstack_original_and_cam,
-    load_checkpoint_state,
-    render_gradcam_overlay,
-    unnormalize_rgb_tensor,
+from src.models.gradcam_analysis import (
+    _load_state_dict,
+    denormalize_image,
+    make_gradcam_overlay,
+    make_side_by_side_pair,
+    shorten_class_name,
 )
 from src.utils.device_check import get_device
 from src.utils.metrics import apply_majority_prior_scale
@@ -204,8 +205,7 @@ def format_display_label(class_name: str) -> str:
     """Zwraca czytelną etykietę kliniczną PL/EN do wyświetlenia w komponencie `gr.Label`."""
     if class_name in CLINICAL_DISPLAY_LABELS:
         return CLINICAL_DISPLAY_LABELS[class_name]
-    clean = str(class_name).strip()
-    return clean if len(clean) <= 42 else clean[:41].rstrip() + "…"
+    return shorten_class_name(class_name, max_len=42)
 
 
 def discover_optuna_params_path(
@@ -815,7 +815,7 @@ class DiagnosticInferenceEngine:
                     pretrained=False,
                     model_name=self.architecture,
                 )
-                state_dict = load_checkpoint_state(self.cnn_weights_path, self.device)
+                state_dict = _load_state_dict(self.cnn_weights_path, self.device)
                 model.load_state_dict(state_dict, strict=True)
                 model.eval()
                 return model
@@ -892,7 +892,7 @@ class DiagnosticInferenceEngine:
         rgb_uint8 = prepare_rgb_image(image)
         transformed = self.transform(image=rgb_uint8)["image"]
         input_tensor = transformed.unsqueeze(0).to(self.device)
-        original_rgb = unnormalize_rgb_tensor(input_tensor, mean=NORM_MEAN, std=NORM_STD)
+        original_rgb = denormalize_image(input_tensor, mean=NORM_MEAN, std=NORM_STD)
         return input_tensor, original_rgb
 
     def _predict_cnn(self, input_tensor: torch.Tensor) -> np.ndarray:
@@ -993,15 +993,15 @@ class DiagnosticInferenceEngine:
 
             decision_probs = prior_adjusted_probs if prior_applied else raw_fusion_probs
             target_idx = self._resolve_gradcam_target_index(decision_probs, gradcam_target)
-            overlay_uint8 = render_gradcam_overlay(
+            overlay_uint8, _heatmap = make_gradcam_overlay(
                 model=self.model,
                 input_tensor=input_tensor,
-                target_idx=target_idx,
+                target_category=target_idx,
                 mean=NORM_MEAN,
                 std=NORM_STD,
             )
 
-        side_by_side = hstack_original_and_cam(original_rgb, overlay_uint8)
+        side_by_side = make_side_by_side_pair(original_rgb, overlay_uint8)
 
         # Spójność kliniczna: wykres prawdopodobieństw i klasa dominująca a posteriori
         # bazują na rzeczywistych prawdopodobieństwach `raw_fusion_probs`, a nie na przeskalowanym

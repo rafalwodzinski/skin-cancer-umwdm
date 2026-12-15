@@ -179,7 +179,7 @@ def test_inference_engine_demo_mode_densenet_and_efficientnet(tmp_path: Path):
         assert sum(result.fusion_probabilities.values()) == pytest.approx(1.0, abs=1e-5)
         assert sum(result.cnn_probabilities.values()) == pytest.approx(1.0, abs=1e-5)
         assert result.gradcam_overlay.shape == (64, 64, 3)
-        assert result.gradcam_side_by_side.shape == (64, 64 * 2 + 4, 3)
+        assert result.gradcam_side_by_side.shape == (64, 64 * 2 + 6, 3)
         assert "MEL" in result.gradcam_target_label
 
 
