@@ -153,7 +153,7 @@ def _render_synthetic_lesion(
         img[:, :, c] = blended * vignette
 
     img = np.clip(img + noise, 0.0, 255.0).astype(np.uint8)
-    pil_img = Image.fromarray(img, mode="RGB").filter(ImageFilter.GaussianBlur(radius=0.8))
+    pil_img = Image.fromarray(img).filter(ImageFilter.GaussianBlur(radius=0.8))
     return pil_img
 
 

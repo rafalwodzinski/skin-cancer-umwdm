@@ -319,7 +319,6 @@ def build_demo(
 
     with gr.Blocks(
         title="Skin Cancer Diagnostic Panel — Late Fusion & Grad-CAM",
-        theme=gr.themes.Soft(),
     ) as demo:
         gr.Markdown(
             """
@@ -629,6 +628,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         server_name=args.host,
         server_port=args.port,
         share=args.share,
+        theme=gr.themes.Soft(),
     )
 
 
