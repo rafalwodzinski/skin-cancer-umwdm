@@ -1,0 +1,237 @@
+{
+  "n_test_samples": 80199,
+  "n_test_patients": 207,
+  "n_test_malignant": 82,
+  "n_test_melanoma": 31,
+  "n_test_biopsied": 202,
+  "frozen_prior_scale": 0.023892186984383144,
+  "frozen_mal_threshold": 0.03,
+  "models": {
+    "Tylko obraz (EfficientNet-B4, 5-fold ens.)": {
+      "model": "Tylko obraz (EfficientNet-B4, 5-fold ens.)",
+      "roc_auc_ovr": 0.8182264550836713,
+      "pr_auc_macro": 0.1472795243104122,
+      "mcc": 0.04948226620121223,
+      "f1_macro": 0.14945968384175462,
+      "sensitivity_macro": 0.2106715117903223,
+      "sensitivity_MEL": 0.12903225806451613,
+      "specificity_macro": 0.892162607917267,
+      "accuracy": 0.9611840546640232,
+      "pauc_80_tpr": 0.109333088163439,
+      "malignant_roc_auc": 0.8537853328531413,
+      "malignant_pr_auc": 0.009603710464429706,
+      "malignant_best_mcc": 0.05713200982710427,
+      "malignant_sens_at_003": 0.9878048780487805,
+      "malignant_spec_at_003": 0.22889024801228203,
+      "biopsied_roc_auc": 0.754187404664442,
+      "biopsied_mcc": 0.2793708029838177,
+      "biopsied_f1_macro": 0.2780412435584849,
+      "biopsied_sens_MEL": 0.25806451612903225
+    },
+    "Tylko obraz (DenseNet-121, 5-fold ens.)": {
+      "model": "Tylko obraz (DenseNet-121, 5-fold ens.)",
+      "roc_auc_ovr": 0.9188204439352977,
+      "pr_auc_macro": 0.15312102035447572,
+      "mcc": 0.08873993337273446,
+      "f1_macro": 0.1570488695237323,
+      "sensitivity_macro": 0.2618653121446283,
+      "sensitivity_MEL": 0.22580645161290322,
+      "specificity_macro": 0.922683398912138,
+      "accuracy": 0.9624932979214205,
+      "pauc_80_tpr": 0.16119623221769866,
+      "malignant_roc_auc": 0.9448516909872969,
+      "malignant_pr_auc": 0.03187071761831647,
+      "malignant_best_mcc": 0.13865977537120805,
+      "malignant_sens_at_003": 0.9146341463414634,
+      "malignant_spec_at_003": 0.810402286655766,
+      "biopsied_roc_auc": 0.7609611940598907,
+      "biopsied_mcc": 0.2387920338160213,
+      "biopsied_f1_macro": 0.3009378763633765,
+      "biopsied_sens_MEL": 0.2903225806451613
+    },
+    "Tylko klinika (GBDT 3D-TBP)": {
+      "model": "Tylko klinika (GBDT 3D-TBP)",
+      "roc_auc_ovr": 0.9453761218842562,
+      "pr_auc_macro": 0.16507797138122673,
+      "mcc": 0.115198219106302,
+      "f1_macro": 0.18962109363133367,
+      "sensitivity_macro": 0.23611565188847053,
+      "sensitivity_MEL": 0.06451612903225806,
+      "specificity_macro": 0.9043574000935547,
+      "accuracy": 0.9872691679447375,
+      "pauc_80_tpr": 0.1584936603388276,
+      "malignant_roc_auc": 0.9495242780604098,
+      "malignant_pr_auc": 0.1003664389371047,
+      "malignant_best_mcc": 0.20367028606765436,
+      "malignant_sens_at_003": 0.36585365853658536,
+      "malignant_spec_at_003": 0.9964551842929715,
+      "biopsied_roc_auc": 0.7297804298450181,
+      "biopsied_mcc": 0.28458122100681843,
+      "biopsied_f1_macro": 0.2977401355114383,
+      "biopsied_sens_MEL": 0.22580645161290322
+    },
+    "Late Fusion (GBDT + Optuna, zamrożony)": {
+      "model": "Late Fusion (GBDT + Optuna, zamrożony)",
+      "roc_auc_ovr": 0.9626905485367081,
+      "pr_auc_macro": 0.17238274750583704,
+      "mcc": 0.15870223296244473,
+      "f1_macro": 0.21748878855369339,
+      "sensitivity_macro": 0.2931191085919168,
+      "sensitivity_MEL": 0.22580645161290322,
+      "specificity_macro": 0.9206126702542596,
+      "accuracy": 0.9874811406626017,
+      "pauc_80_tpr": 0.17832554036063716,
+      "malignant_roc_auc": 0.9727462610322647,
+      "malignant_pr_auc": 0.15261771414542954,
+      "malignant_best_mcc": 0.23909056402410483,
+      "malignant_sens_at_003": 0.45121951219512196,
+      "malignant_spec_at_003": 0.996168104147684,
+      "biopsied_roc_auc": 0.7492387878657331,
+      "biopsied_mcc": 0.31816089659902463,
+      "biopsied_f1_macro": 0.3444490877006843,
+      "biopsied_sens_MEL": 0.3225806451612903
+    }
+  },
+  "per_fold_test_stability": {
+    "densenet121_roc_auc_mean": 0.8982486326923771,
+    "densenet121_roc_auc_std": 0.008501504313199442,
+    "densenet121_mcc_mean": 0.08213204214719307,
+    "densenet121_mcc_std": 0.003574576684521922,
+    "efficientnet_b4_roc_auc_mean": 0.8043556007481513,
+    "efficientnet_b4_roc_auc_std": 0.018428215903531116,
+    "efficientnet_b4_mcc_mean": 0.04773064306299655,
+    "efficientnet_b4_mcc_std": 0.005275786785434214,
+    "late_fusion_single_fold_cnn_roc_auc_mean": 0.9613434142856627,
+    "late_fusion_single_fold_cnn_mcc_mean": 0.15201776963981745
+  },
+  "final_per_class": [
+    {
+      "class_id": 0,
+      "class_name": "Benign (unspecified)",
+      "support": 79997,
+      "tp": 79146,
+      "recall": 0.9893621010787904,
+      "precision": 0.9986120924598768,
+      "f1": 0.9939655767866226
+    },
+    {
+      "class_id": 1,
+      "class_name": "Benign epidermal proliferations",
+      "support": 17,
+      "tp": 0,
+      "recall": 0.0,
+      "precision": 0.0,
+      "f1": 0.0
+    },
+    {
+      "class_id": 2,
+      "class_name": "Benign melanocytic proliferations",
+      "support": 89,
+      "tp": 29,
+      "recall": 0.3258426966292135,
+      "precision": 0.04692556634304207,
+      "f1": 0.08203677510608204
+    },
+    {
+      "class_id": 3,
+      "class_name": "Indeterminate melanocytic proliferations",
+      "support": 14,
+      "tp": 1,
+      "recall": 0.07142857142857142,
+      "precision": 0.5,
+      "f1": 0.125
+    },
+    {
+      "class_id": 4,
+      "class_name": "Malignant adnexal epithelial proliferations - Follicular",
+      "support": 33,
+      "tp": 9,
+      "recall": 0.2727272727272727,
+      "precision": 0.05056179775280899,
+      "f1": 0.08530805687203791
+    },
+    {
+      "class_id": 5,
+      "class_name": "Malignant epidermal proliferations",
+      "support": 18,
+      "tp": 3,
+      "recall": 0.16666666666666666,
+      "precision": 0.1,
+      "f1": 0.125
+    },
+    {
+      "class_id": 6,
+      "class_name": "Malignant melanocytic proliferations (Melanoma)",
+      "support": 31,
+      "tp": 7,
+      "recall": 0.22580645161290322,
+      "precision": 0.07368421052631578,
+      "f1": 0.1111111111111111
+    }
+  ],
+  "final_confusion_matrix": [
+    [
+      79146,
+      17,
+      577,
+      1,
+      158,
+      22,
+      76
+    ],
+    [
+      12,
+      0,
+      1,
+      0,
+      3,
+      0,
+      1
+    ],
+    [
+      50,
+      0,
+      29,
+      0,
+      1,
+      1,
+      8
+    ],
+    [
+      11,
+      1,
+      1,
+      1,
+      0,
+      0,
+      0
+    ],
+    [
+      18,
+      0,
+      1,
+      0,
+      9,
+      4,
+      1
+    ],
+    [
+      7,
+      2,
+      0,
+      0,
+      4,
+      3,
+      2
+    ],
+    [
+      12,
+      0,
+      9,
+      0,
+      3,
+      0,
+      7
+    ]
+  ]
+}
