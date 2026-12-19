@@ -492,7 +492,7 @@ def build_demo(
                     image_input = gr.Image(
                         label="Obraz dermatoskopowy zmiany",
                         type="pil",
-                        sources=["upload", "clipboard"],
+                        sources=["upload"],
                         height=305,
                     )
                 with gr.Column(scale=6):
