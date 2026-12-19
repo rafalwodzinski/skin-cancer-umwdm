@@ -512,3 +512,24 @@ def test_gradio_blocks_build_and_diagnosis_callback(tmp_path: Path):
     )
     assert len(empty_steps) == 1
     assert empty_steps[0][5]["visible"] is False
+
+
+def test_example_table_has_single_age_column_with_number_or_unknown():
+    rows = [
+        ["a.png", 68.0, False, 11.5, "male", "posterior torso", 6],
+        ["b.png", None, True, 3.4, "female", "head/neck", 2],
+    ]
+    table = app.format_example_table_rows(rows)
+    assert len(app.EXAMPLE_TABLE_HEADERS) == len(table[0]) == 6
+    assert table[0][1] == "68"
+    assert table[1][1] == "nieznany"
+    assert table[0][3] == "Mężczyzna"
+
+    known = app.apply_example_row(rows, 0)
+    assert known[1]["value"] == 68.0 and known[1]["interactive"] is True
+    assert known[2] is False
+
+    unknown = app.apply_example_row(rows, [1, 0])
+    assert unknown[1]["interactive"] is False
+    assert unknown[2] is True
+    assert unknown[5] == "head/neck"

@@ -275,11 +275,13 @@ def load_gradio_examples(
         img_path = active_dir / str(rec["filename"])
         if not img_path.is_file():
             continue
+        age_value = rec.get("age_approx")
+        age_known = age_value is not None
         rows.append(
             [
                 str(img_path),
-                float(rec["age_approx"]),
-                False,
+                float(age_value) if age_known else None,
+                not age_known,
                 float(rec["clin_size_long_diam_mm"]),
                 str(rec["sex"]),
                 str(rec["anatom_site_general"]),

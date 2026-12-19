@@ -9,7 +9,7 @@ Funkcjonalność:
 - multimodalna klasyfikacja Late Fusion (`DenseNet-121` / `EfficientNet-B4` +
   dedykowany meta-klasyfikator `.joblib`) wraz z porównaniem do samej sieci CNN,
 - wizualizacja wyjaśnialności XAI (mapa cieplna Grad-CAM dla wybranej klasy),
-- sekcja `gr.Examples()` z przykładowymi przypadkami klinicznymi.
+- tabela przykładowych przypadków klinicznych (`gr.Dataset`) wczytująca dane do formularza.
 
 Uruchomienie lokalne:
     python app.py
@@ -206,6 +206,12 @@ CLINICAL_FORM_CSS = """
     border-color: var(--color-accent, #ea580c) !important;
     color: var(--color-accent, #c2410c) !important;
 }
+/* Pole zdjęcia wypełnia całą wysokość karty (bez szarego pasa pod ramką uploadu) */
+.sc-image-input {
+    flex: 1 1 auto !important;
+    height: auto !important;
+    min-height: 305px !important;
+}
 </style>
 """
 
@@ -242,6 +248,47 @@ SITE_LABELS: Dict[str, str] = {
 SITE_CHOICES: Tuple[Tuple[str, str], ...] = tuple(
     (label, key) for key, label in SITE_LABELS.items()
 )
+
+EXAMPLE_TABLE_HEADERS = ["Obraz", "Wiek", "Średnica [mm]", "Płeć", "Lokalizacja", "Liczba zmian"]
+EXAMPLE_TABLE_COMPONENTS = ["image", "textbox", "textbox", "textbox", "textbox", "textbox"]
+_SEX_VALUE_TO_LABEL = {value: label for label, value in SEX_CHOICES}
+
+
+def format_example_table_rows(rows: Sequence[Sequence[Any]]) -> list:
+    """
+    Przekształca wiersze przykładów do czytelnej tabeli z jedną kolumną `Wiek`
+    (liczba lat albo `nieznany`) zamiast osobnych kolumn z liczbą i znacznikiem braku.
+    """
+    table: list = []
+    for img, age, age_missing, diameter, sex, site, lesion_count in rows:
+        age_text = "nieznany" if (age_missing or age is None) else f"{float(age):.0f}"
+        table.append(
+            [
+                img,
+                age_text,
+                f"{float(diameter):.1f}",
+                _SEX_VALUE_TO_LABEL.get(str(sex), str(sex)),
+                SITE_LABELS.get(str(site), str(site)),
+                str(int(lesion_count)),
+            ]
+        )
+    return table
+
+
+def apply_example_row(rows: Sequence[Sequence[Any]], index: Any) -> Tuple[Any, ...]:
+    """Zwraca aktualizacje formularza dla klikniętego wiersza tabeli przykładów."""
+    row_index = index[0] if isinstance(index, (list, tuple)) else index
+    img, age, age_missing, diameter, sex, site, lesion_count = rows[int(row_index)]
+    missing = bool(age_missing) or age is None
+    return (
+        img,
+        gr.update(value=55 if missing else float(age), interactive=not missing),
+        missing,
+        float(diameter),
+        sex,
+        site,
+        int(lesion_count),
+    )
 
 
 class EngineRegistry:
@@ -540,6 +587,7 @@ def build_demo(
                         type="pil",
                         sources=["upload"],
                         height=305,
+                        elem_classes=["sc-image-input"],
                     )
                 with gr.Column(scale=6):
                     with gr.Column(elem_classes=["sc-age-box"]):
@@ -628,17 +676,11 @@ def build_demo(
 
         # 3. DÓŁ (pod całością): Przykłady pacjentów + zwięzła stopka kliniczna
         with gr.Accordion("Przykłady pacjentów", open=True):
-            gr.Examples(
-                examples=example_rows,
-                inputs=[
-                    image_input,
-                    age_slider,
-                    age_missing_cb,
-                    diameter_slider,
-                    sex_input,
-                    site_input,
-                    lesion_count_slider,
-                ],
+            example_table = gr.Dataset(
+                components=EXAMPLE_TABLE_COMPONENTS,
+                headers=EXAMPLE_TABLE_HEADERS,
+                samples=format_example_table_rows(example_rows),
+                type="index",
                 label="Kliknij wiersz, aby wczytać obraz i dane wywiadu do formularza powyżej",
             )
 
@@ -690,6 +732,21 @@ def build_demo(
                 gr.update(visible=False),
                 gr.update(interactive=True, value="Analizuj przypadek"),
             )
+
+        example_table.click(
+            fn=lambda idx: apply_example_row(example_rows, idx),
+            inputs=[example_table],
+            outputs=[
+                image_input,
+                age_slider,
+                age_missing_cb,
+                diameter_slider,
+                sex_input,
+                site_input,
+                lesion_count_slider,
+            ],
+            show_progress="hidden",
+        )
 
         age_missing_cb.change(
             fn=lambda is_missing: gr.update(interactive=not bool(is_missing)),
