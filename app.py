@@ -40,7 +40,9 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.models.inference import (
     ANATOM_SITE_OPTIONS,
+    CLINICAL_DISPLAY_LABELS,
     DEFAULT_IMG_SIZE,
+    DEFAULT_ISIC2024_IDDX2_CLASSES,
     SEX_OPTIONS,
     SUPPORTED_ARCHITECTURES,
     ClinicalMetadata,
@@ -88,6 +90,78 @@ def _html_component(value: str) -> gr.HTML:
     if _HTML_SUPPORTS_PADDING:
         return gr.HTML(value=value, padding=False)
     return gr.HTML(value=value)
+
+
+GRADCAM_TARGET_CHOICES = [
+    AUTO_GRADCAM_OPTION,
+    *[CLINICAL_DISPLAY_LABELS[c] for c in DEFAULT_ISIC2024_IDDX2_CLASSES],
+]
+
+ARCHITECTURE_CHOICES: Tuple[Tuple[str, str], ...] = (
+    ("DenseNet-121 (domyślny)", "densenet121"),
+    ("EfficientNet-B4 (challenger)", "efficientnet_b4"),
+)
+
+CLINICAL_FORM_CSS = """
+<style>
+/* Pole liczbowe jako główne wejście formularza, suwak poniżej jako dyskretna pomoc */
+.sc-clinical-slider .head {
+    flex-direction: column !important;
+    align-items: stretch !important;
+    gap: 6px !important;
+    margin-bottom: 7px !important;
+}
+.sc-clinical-slider .head > .tab-like-container {
+    margin-left: 0 !important;
+    width: 100% !important;
+    height: 38px !important;
+    border-radius: 6px !important;
+    border: 1px solid var(--input-border-color, #d1d5db) !important;
+    background: var(--input-background-fill, #ffffff) !important;
+}
+.sc-clinical-slider .head input[type="number"] {
+    width: 100% !important;
+    height: 100% !important;
+    text-align: left !important;
+    padding: 6px 11px !important;
+    font-size: 0.94rem !important;
+    font-weight: 500 !important;
+}
+.sc-clinical-slider .reset-button {
+    display: none !important;
+}
+.sc-clinical-slider .slider_input_container {
+    opacity: 0.72;
+    gap: 6px !important;
+    --slider-color: #64748b !important;
+}
+.sc-clinical-slider .slider_input_container:hover {
+    opacity: 0.95;
+}
+.sc-clinical-slider input[type="range"]::-webkit-slider-runnable-track {
+    height: 4px !important;
+}
+.sc-clinical-slider input[type="range"]::-webkit-slider-thumb {
+    height: 13px !important;
+    width: 13px !important;
+    margin-top: -4.5px !important;
+    border: 1.5px solid #475569 !important;
+}
+.sc-clinical-slider input[type="range"]::-moz-range-track,
+.sc-clinical-slider input[type="range"]::-moz-range-progress {
+    height: 4px !important;
+}
+.sc-clinical-slider input[type="range"]::-moz-range-thumb {
+    height: 13px !important;
+    width: 13px !important;
+    border: 1.5px solid #475569 !important;
+}
+.sc-clinical-slider .min_value,
+.sc-clinical-slider .max_value {
+    font-size: 0.72rem !important;
+}
+</style>
+"""
 
 
 SEX_LABEL_TO_VALUE = {
@@ -412,8 +486,9 @@ def build_demo(
     with gr.Blocks(
         title="Ocena zmian skórnych — Late Fusion i Grad-CAM",
     ) as demo:
-        gr.Markdown(
-            '<div style="display:flex;justify-content:space-between;align-items:baseline;'
+        _html_component(
+            CLINICAL_FORM_CSS
+            + '<div style="display:flex;justify-content:space-between;align-items:baseline;'
             'flex-wrap:wrap;gap:8px;padding-bottom:2px;">'
             "<div>"
             '<div style="font-size:1.28rem;font-weight:700;letter-spacing:-0.01em;">'
@@ -436,7 +511,7 @@ def build_demo(
                         label="Obraz dermatoskopowy zmiany",
                         type="pil",
                         sources=["upload", "clipboard"],
-                        height=275,
+                        height=305,
                     )
                 with gr.Column(scale=6):
                     with gr.Row():
@@ -446,6 +521,7 @@ def build_demo(
                             value=55,
                             step=1,
                             label="Wiek pacjenta [lata]",
+                            elem_classes=["sc-clinical-slider"],
                             scale=3,
                         )
                         age_missing_cb = gr.Checkbox(
@@ -460,6 +536,7 @@ def build_demo(
                             value=5.0,
                             step=0.1,
                             label="Najdłuższa średnica zmiany [mm]",
+                            elem_classes=["sc-clinical-slider"],
                         )
                         lesion_count_slider = gr.Slider(
                             minimum=1,
@@ -467,6 +544,7 @@ def build_demo(
                             value=1,
                             step=1,
                             label="Liczba zmian u pacjenta",
+                            elem_classes=["sc-clinical-slider"],
                         )
                     with gr.Row():
                         sex_input = gr.Dropdown(
@@ -486,6 +564,19 @@ def build_demo(
                             scale=3,
                         )
                         clear_btn = gr.Button("Wyczyść", variant="secondary", scale=1)
+
+        with gr.Accordion("Ustawienia modelu i wyjaśnialności (zaawansowane)", open=False):
+            with gr.Row():
+                architecture_dropdown = gr.Dropdown(
+                    choices=list(ARCHITECTURE_CHOICES),
+                    value=resolved_default_arch,
+                    label="Model bazowy CNN",
+                )
+                gradcam_target_dropdown = gr.Dropdown(
+                    choices=GRADCAM_TARGET_CHOICES,
+                    value=AUTO_GRADCAM_OPTION,
+                    label="Klasa docelowa mapy Grad-CAM",
+                )
 
         # 2. ŚRODEK: Raport z analizy na pełną szerokość (sekcja wyników ukryta dopóki brak analizy)
         summary_output = _html_component(DEFAULT_SUMMARY_PLACEHOLDER)
@@ -533,6 +624,8 @@ def build_demo(
             sex_val: str,
             site_val: str,
             lesion_cnt: int,
+            arch: str,
+            cam_target: str,
         ) -> Iterator[Tuple[str, Dict[str, float], Dict[str, float], Optional[np.ndarray], str, Any, Any]]:
             yield from stream_diagnosis(
                 image=img,
@@ -542,8 +635,8 @@ def build_demo(
                 sex=sex_val,
                 anatom_site_general=site_val,
                 patient_lesion_count=lesion_cnt,
-                architecture=resolved_default_arch,
-                gradcam_target=AUTO_GRADCAM_OPTION,
+                architecture=arch,
+                gradcam_target=cam_target,
                 apply_prior_calibration=True,
                 gradcam_view_mode=DEFAULT_GRADCAM_VIEW,
                 registry=active_registry,
@@ -559,6 +652,8 @@ def build_demo(
                 "female",
                 "posterior torso",
                 1,
+                resolved_default_arch,
+                AUTO_GRADCAM_OPTION,
                 DEFAULT_SUMMARY_PLACEHOLDER,
                 {},
                 {},
@@ -574,6 +669,12 @@ def build_demo(
             outputs=[age_slider],
         )
 
+        architecture_dropdown.change(
+            fn=lambda arch: format_status_banner(active_registry.get(arch)),
+            inputs=[architecture_dropdown],
+            outputs=[status_banner],
+        )
+
         analyze_btn.click(
             fn=_predict_callback,
             inputs=[
@@ -584,6 +685,8 @@ def build_demo(
                 sex_input,
                 site_input,
                 lesion_count_slider,
+                architecture_dropdown,
+                gradcam_target_dropdown,
             ],
             outputs=[
                 summary_output,
@@ -609,6 +712,8 @@ def build_demo(
                 sex_input,
                 site_input,
                 lesion_count_slider,
+                architecture_dropdown,
+                gradcam_target_dropdown,
                 summary_output,
                 fusion_label,
                 cnn_label,
