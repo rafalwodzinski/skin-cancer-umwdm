@@ -40,9 +40,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.models.inference import (
     ANATOM_SITE_OPTIONS,
-    CLINICAL_DISPLAY_LABELS,
     DEFAULT_IMG_SIZE,
-    DEFAULT_ISIC2024_IDDX2_CLASSES,
     SEX_OPTIONS,
     SUPPORTED_ARCHITECTURES,
     ClinicalMetadata,
@@ -91,10 +89,6 @@ def _html_component(value: str) -> gr.HTML:
         return gr.HTML(value=value, padding=False)
     return gr.HTML(value=value)
 
-GRADCAM_TARGET_CHOICES = [
-    AUTO_GRADCAM_OPTION,
-    *[CLINICAL_DISPLAY_LABELS[c] for c in DEFAULT_ISIC2024_IDDX2_CLASSES],
-]
 
 SEX_LABEL_TO_VALUE = {
     "Kobieta": "female",
@@ -442,13 +436,13 @@ def build_demo(
                         label="Obraz dermatoskopowy zmiany",
                         type="pil",
                         sources=["upload", "clipboard"],
-                        height=265,
+                        height=275,
                     )
                 with gr.Column(scale=6):
                     with gr.Row():
                         age_slider = gr.Slider(
-                            minimum=1,
-                            maximum=105,
+                            minimum=0,
+                            maximum=110,
                             value=55,
                             step=1,
                             label="Wiek pacjenta [lata]",
@@ -459,13 +453,21 @@ def build_demo(
                             label="Wiek nieznany",
                             scale=1,
                         )
-                    diameter_slider = gr.Slider(
-                        minimum=0.5,
-                        maximum=30.0,
-                        value=5.0,
-                        step=0.1,
-                        label="Najdłuższa średnica zmiany [mm]",
-                    )
+                    with gr.Row():
+                        diameter_slider = gr.Slider(
+                            minimum=0.5,
+                            maximum=30.0,
+                            value=5.0,
+                            step=0.1,
+                            label="Najdłuższa średnica zmiany [mm]",
+                        )
+                        lesion_count_slider = gr.Slider(
+                            minimum=1,
+                            maximum=50,
+                            value=1,
+                            step=1,
+                            label="Liczba zmian u pacjenta",
+                        )
                     with gr.Row():
                         sex_input = gr.Dropdown(
                             choices=list(SEX_CHOICES),
@@ -484,45 +486,6 @@ def build_demo(
                             scale=3,
                         )
                         clear_btn = gr.Button("Wyczyść", variant="secondary", scale=1)
-
-        with gr.Accordion(
-            "Parametry zaawansowane (liczba zmian pacjenta, architektura CNN i ustawienia Grad-CAM)",
-            open=False,
-        ):
-            with gr.Row():
-                lesion_count_slider = gr.Slider(
-                    minimum=1,
-                    maximum=50,
-                    value=1,
-                    step=1,
-                    label="Liczba ocenianych zmian u pacjenta",
-                    scale=2,
-                )
-                architecture_dropdown = gr.Dropdown(
-                    choices=list(SUPPORTED_ARCHITECTURES),
-                    value=resolved_default_arch,
-                    label="Architektura CNN",
-                    scale=2,
-                )
-                gradcam_target_dropdown = gr.Dropdown(
-                    choices=GRADCAM_TARGET_CHOICES,
-                    value=AUTO_GRADCAM_OPTION,
-                    label="Klasa docelowa Grad-CAM",
-                    scale=3,
-                )
-            with gr.Row():
-                gradcam_view_radio = gr.Radio(
-                    choices=[
-                        DEFAULT_GRADCAM_VIEW,
-                        "Sama nakładka Grad-CAM",
-                    ],
-                    value=DEFAULT_GRADCAM_VIEW,
-                    label="Tryb podglądu mapy aktywacji",
-                )
-                prior_calibration_cb = gr.Checkbox(
-                    value=True,
-                    label="Korekta priora MCC dla klas mniejszościowych i auto-Grad-CAM",
-                )
 
         # 2. ŚRODEK: Raport z analizy na pełną szerokość (sekcja wyników ukryta dopóki brak analizy)
         summary_output = _html_component(DEFAULT_SUMMARY_PLACEHOLDER)
@@ -570,10 +533,6 @@ def build_demo(
             sex_val: str,
             site_val: str,
             lesion_cnt: int,
-            arch: str,
-            cam_target: str,
-            prior_cal: bool,
-            cam_view: str,
         ) -> Iterator[Tuple[str, Dict[str, float], Dict[str, float], Optional[np.ndarray], str, Any, Any]]:
             yield from stream_diagnosis(
                 image=img,
@@ -583,10 +542,10 @@ def build_demo(
                 sex=sex_val,
                 anatom_site_general=site_val,
                 patient_lesion_count=lesion_cnt,
-                architecture=arch,
-                gradcam_target=cam_target,
-                apply_prior_calibration=prior_cal,
-                gradcam_view_mode=cam_view,
+                architecture=resolved_default_arch,
+                gradcam_target=AUTO_GRADCAM_OPTION,
+                apply_prior_calibration=True,
+                gradcam_view_mode=DEFAULT_GRADCAM_VIEW,
                 registry=active_registry,
             )
 
@@ -600,10 +559,6 @@ def build_demo(
                 "female",
                 "posterior torso",
                 1,
-                resolved_default_arch,
-                AUTO_GRADCAM_OPTION,
-                DEFAULT_GRADCAM_VIEW,
-                True,
                 DEFAULT_SUMMARY_PLACEHOLDER,
                 {},
                 {},
@@ -629,10 +584,6 @@ def build_demo(
                 sex_input,
                 site_input,
                 lesion_count_slider,
-                architecture_dropdown,
-                gradcam_target_dropdown,
-                prior_calibration_cb,
-                gradcam_view_radio,
             ],
             outputs=[
                 summary_output,
@@ -658,10 +609,6 @@ def build_demo(
                 sex_input,
                 site_input,
                 lesion_count_slider,
-                architecture_dropdown,
-                gradcam_target_dropdown,
-                gradcam_view_radio,
-                prior_calibration_cb,
                 summary_output,
                 fusion_label,
                 cnn_label,
