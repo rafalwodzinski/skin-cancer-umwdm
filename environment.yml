@@ -30,3 +30,5 @@ dependencies:
     - segmentation-models-pytorch>=0.3.4
     - shap>=0.45.0
     - grad-cam>=1.5.5
+    - gradio>=4.40.0,<6.0.0
+    - huggingface-hub>=0.23.0

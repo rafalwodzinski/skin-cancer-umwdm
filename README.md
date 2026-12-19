@@ -16,12 +16,17 @@ The project compares deep transfer learning architectures (**DenseNet-121** base
 ```text
 skin-cancer-umwdm/
 ├── 01_clinical_eda.ipynb     # EDA kliniczna i testy statystyczne dla ISIC 2024
+├── app.py                    # Interaktywny panel diagnostyczny Gradio (lokalnie / HF Spaces)
 ├── train.py                  # Główny skrypt CLI do treningu pojedynczego foldu
 ├── environment.yml           # Definicja środowiska Conda / Mamba
 ├── requirements.txt          # Zależności dla instalatora pip / venv
-├── .env.example              # Szablon konfiguracji zmiennych środowiskowych i Kaggle API
+├── requirements-hf.txt       # Odchudzone zależności pod wdrożenie na Hugging Face Spaces
+├── .env.example              # Szablon konfiguracji zmiennych środowiskowych (Kaggle + HF Hub)
 ├── .gitignore                # Reguły ignorowania plików dla Git
 ├── README.md                 # Dokumentacja projektu
+│
+├── examples/                 # Przykładowe przypadki pacjentów do sekcji `gr.Examples()` w `app.py`
+├── docs/                     # Instrukcja wdrożenia demo na Hugging Face Spaces (`hf_spaces_deployment.md`)
 │
 ├── data/                     # Katalog danych lokalnych (ignorowany w git)
 │   ├── raw/                  # Surowe wycinki obrazów i metadane ISIC 2024 (.gitkeep)
@@ -45,6 +50,8 @@ skin-cancer-umwdm/
 │   │   ├── efficientnet_b4.py # CV EfficientNet-B4, OOF, Late Fusion i porównanie architektur
 │   │   ├── extract_features.py # Eksport OOF .parquet (embeddingi CNN + prawdopodobieństwa + image_id)
 │   │   ├── feature_fusion.py # Eksperyment: Feature Fusion (Raw 1024 vs PCA-16) vs Late Fusion (SVC, RF)
+│   │   ├── gradcam_analysis.py # Mapy cieplne Grad-CAM oraz analiza błędów FN_MEL
+│   │   ├── inference.py      # Potok wnioskowania pojedynczej próbki (CNN + Late Fusion + Grad-CAM)
 │   │   ├── late_fusion.py    # Late Fusion (Stacking OOF + metadane) + optymalizacja Optuna i eksport .joblib
 │   │   ├── shap_analysis.py  # Wyjaśnialność SHAP (globalne MEL/BCC + lokalne waterfall)
 │   │   ├── trainer.py        # Klasa Trainer (AMP, akumulacja gradientów, CrossEntropyLoss, CSVLogger)
@@ -52,6 +59,7 @@ skin-cancer-umwdm/
 │   └── utils/
 │       ├── __init__.py
 │       ├── artifact_sync.py  # Synchronizacja (download/upload) artefaktów modeli z Kaggle
+│       ├── demo_examples.py  # Generator i loader przykładowych przypadków do Gradio `gr.Examples()`
 │       ├── device_check.py   # Weryfikacja akceleratora sprzętowego (CUDA / MPS / CPU)
 │       ├── logger.py         # Eksport modułu CSVLogger
 │       └── metrics.py        # Metryki medyczne (MCC, F1, ROC-AUC, PR-AUC, czułość MEL)
@@ -59,6 +67,7 @@ skin-cancer-umwdm/
 ├── tests/                    # Pakiet testów jednostkowych (pytest)
 │   ├── __init__.py
 │   ├── conftest.py           # Fixtury (syntetyczne obrazy, ramki metadanych)
+│   ├── test_app_gui.py       # Testy panelu Gradio (`app.py`), silnika `inference.py` i przykładów
 │   ├── test_augmentations.py # Testy potoków Albumentations
 │   ├── test_data_infrastructure.py # Testy infrastruktury danych, Kaggle API i akceleratorów
 │   ├── test_dataset.py       # Testy kształtu tensorów, paddingu do 16 i masek
@@ -453,6 +462,21 @@ python -m src.models.pad_ufes_eval --device mps --num-workers 6
 ```
 
 Wyniki zapisywane są w `reports/pad_ufes_20_domain_shift.md`, `reports/pad_ufes_20_metrics.csv` oraz na wykresie 300 DPI `figures/pad_ufes_20_domain_shift.png`.
+
+### Krok 9: Interaktywny panel diagnostyczny Gradio i wdrożenie na Hugging Face Spaces (`app.py`)
+
+Aplikacja `app.py` udostępnia panel dla lekarza oparty o `gr.Blocks()` i `gr.Examples()`, łączący obraz dermatoskopowy z metadanymi klinicznymi (wiek, średnica zmiany, płeć, lokalizacja anatomiczna, liczba zmian pacjenta) w predykcję **Late Fusion** oraz wizualizację **Grad-CAM**:
+
+```bash
+# Uruchomienie lokalne (automatycznie wykrywa wagi w models/ lub startuje w trybie demonstracyjnym):
+python app.py
+
+# Uruchomienie z wymuszeniem CPU na wybranym porcie:
+python app.py --device cpu --port 7860
+```
+
+- Jeśli w katalogu `models/` znajdują się pobrane artefakty (`DenseNet-121_fold0.pth` i `meta_classifier_best.joblib`, lub dla `EfficientNet-B4` odpowiednio `EfficientNet-B4_fold0.pth` i `models/efficientnet_b4/late_fusion/meta_classifier_best.joblib`), panel korzysta z pełnego wytrenowanego potoku ISIC 2024 wraz z kalibracją progu z `reports/optuna_best_params.json`.
+- W przypadku braku wag lokalnych można wskazać repozytorium na Hugging Face Hub zmienną `HF_MODEL_REPO_ID` oraz opcjonalnie `HF_MODEL_REVISION` (szczegóły w `docs/hf_spaces_deployment.md` oraz odchudzonym pliku CPU `requirements-hf.txt`).
 
 ### Dostępne parametry CLI (`train.py --help`):
 
