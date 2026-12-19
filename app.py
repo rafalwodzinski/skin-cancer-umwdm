@@ -249,10 +249,16 @@ CLINICAL_FORM_CSS = """
     flex: 1 1 auto !important;
     height: 100% !important;
 }
-/* Wyraźne wyszarzenie nieaktywnego przycisku Analizuj przypadek */
-button.sc-analyze-btn[disabled] {
-    opacity: 0.45 !important;
-    filter: grayscale(0.6) !important;
+/* Czysty, neutralnie szary stan nieaktywnego przycisku Analizuj przypadek (bez brązowego odcienia) */
+button.sc-analyze-btn[disabled],
+button.sc-analyze-btn[disabled]:hover {
+    background: var(--background-fill-secondary, #f1f5f9) !important;
+    background-image: none !important;
+    color: var(--body-text-color-subdued, #94a3b8) !important;
+    border: 1px solid var(--border-color-primary, #cbd5e1) !important;
+    box-shadow: none !important;
+    opacity: 1 !important;
+    filter: none !important;
     cursor: not-allowed !important;
 }
 </style>
