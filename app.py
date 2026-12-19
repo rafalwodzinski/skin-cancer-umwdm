@@ -19,12 +19,13 @@ from __future__ import annotations
 
 import argparse
 import html
+import inspect
 import logging
 import os
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, Optional, Sequence, Tuple, Union
 
 os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
@@ -62,6 +63,33 @@ DEFAULT_SUMMARY_PLACEHOLDER = (
     "<strong>Analizuj przypadek</strong>."
     "</div>"
 )
+
+LOADING_SPINNER_HTML = (
+    "<style>@keyframes sc-spin { to { transform: rotate(360deg); } }</style>"
+    '<div style="display:flex;align-items:center;gap:12px;'
+    "border:1px solid var(--border-color-primary, #e5e7eb);"
+    "border-radius:8px;padding:16px 18px;"
+    'background:var(--background-fill-secondary, #f9fafb);font-size:0.88rem;">'
+    '<span style="width:18px;height:18px;border:2.5px solid rgba(107,114,128,0.28);'
+    "border-top-color:var(--color-accent, #ea580c);border-radius:50%;"
+    'display:inline-block;flex-shrink:0;animation:sc-spin 0.75s linear infinite;"></span>'
+    "<div>"
+    '<div style="font-weight:600;">Trwa analiza przypadku…</div>'
+    '<div style="font-size:0.80rem;opacity:0.75;margin-top:1px;">'
+    "Ekstrakcja cech CNN, fuzja z wywiadem klinicznym i generowanie mapy Grad-CAM"
+    "</div>"
+    "</div>"
+    "</div>"
+)
+
+_HTML_SUPPORTS_PADDING = "padding" in inspect.signature(gr.HTML.__init__).parameters
+
+
+def _html_component(value: str) -> gr.HTML:
+    """Tworzy komponent `gr.HTML` bez ostrzeżeń deprecation w Gradio 4.x/5.x/6.x."""
+    if _HTML_SUPPORTS_PADDING:
+        return gr.HTML(value=value, padding=False)
+    return gr.HTML(value=value)
 
 GRADCAM_TARGET_CHOICES = [
     AUTO_GRADCAM_OPTION,
@@ -302,6 +330,63 @@ def run_diagnosis(
     )
 
 
+def stream_diagnosis(
+    image: Optional[Union[Image.Image, np.ndarray, str]],
+    age_approx: float,
+    age_is_missing: bool,
+    clin_size_long_diam_mm: float,
+    sex: str,
+    anatom_site_general: str,
+    patient_lesion_count: int,
+    architecture: str,
+    gradcam_target: str,
+    apply_prior_calibration: bool,
+    gradcam_view_mode: str,
+    registry: EngineRegistry,
+) -> Iterator[Tuple[str, Dict[str, float], Dict[str, float], Optional[np.ndarray], str, Any, Any]]:
+    """
+    Generator dla zdarzenia kliknięcia w Gradio:
+    1. Podczas oczekiwania ukrywa puste panele wyników i pokazuje animowany spinner ładowania,
+    2. Po zakończeniu wnioskowania odsłania sekcję z mapą Grad-CAM oraz wykresami Late Fusion i CNN
+       (lub pozostawia ją ukrytą, jeśli nie wgrano obrazu albo wystąpił błąd walidacji).
+    """
+    if image is not None:
+        yield (
+            LOADING_SPINNER_HTML,
+            {},
+            {},
+            None,
+            gr.update(),
+            gr.update(visible=False),
+            gr.update(interactive=False, value="Analizowanie…"),
+        )
+
+    summary_md, fusion_probs, cnn_probs, cam_image, status_md = run_diagnosis(
+        image=image,
+        age_approx=age_approx,
+        age_is_missing=age_is_missing,
+        clin_size_long_diam_mm=clin_size_long_diam_mm,
+        sex=sex,
+        anatom_site_general=anatom_site_general,
+        patient_lesion_count=patient_lesion_count,
+        architecture=architecture,
+        gradcam_target=gradcam_target,
+        apply_prior_calibration=apply_prior_calibration,
+        gradcam_view_mode=gradcam_view_mode,
+        registry=registry,
+    )
+    has_results = cam_image is not None and bool(fusion_probs)
+    yield (
+        summary_md,
+        fusion_probs,
+        cnn_probs,
+        cam_image,
+        status_md,
+        gr.update(visible=has_results),
+        gr.update(interactive=True, value="Analizuj przypadek"),
+    )
+
+
 CLINICAL_FOOTER_HTML = (
     '<div style="margin-top:6px;padding-top:8px;'
     'border-top:1px solid var(--border-color-primary, #e5e7eb);'
@@ -347,7 +432,7 @@ def build_demo(
             "</div>"
         )
 
-        status_banner = gr.Markdown(format_status_banner(initial_engine))
+        status_banner = _html_component(format_status_banner(initial_engine))
 
         # 1. GÓRA: Karta badania pacjenta (zdjęcie po lewej + formularz wywiadu po prawej)
         with gr.Group():
@@ -438,10 +523,10 @@ def build_demo(
                     label="Korekta priora MCC dla klas mniejszościowych i auto-Grad-CAM",
                 )
 
-        # 2. ŚRODEK: Raport z analizy na pełną szerokość (baner KPI + Grad-CAM obok szerokich wykresów)
-        summary_output = gr.Markdown(DEFAULT_SUMMARY_PLACEHOLDER)
+        # 2. ŚRODEK: Raport z analizy na pełną szerokość (sekcja wyników ukryta dopóki brak analizy)
+        summary_output = _html_component(DEFAULT_SUMMARY_PLACEHOLDER)
 
-        with gr.Row():
+        with gr.Row(visible=False) as results_row:
             with gr.Column(scale=5):
                 gradcam_output = gr.Image(
                     label="Wizualizacja obszarów decyzyjnych (Grad-CAM)",
@@ -474,7 +559,7 @@ def build_demo(
                 label="Kliknij wiersz, aby wczytać obraz i dane wywiadu do formularza powyżej",
             )
 
-        gr.Markdown(CLINICAL_FOOTER_HTML)
+        _html_component(CLINICAL_FOOTER_HTML)
 
         def _predict_callback(
             img: Optional[Image.Image],
@@ -488,8 +573,8 @@ def build_demo(
             cam_target: str,
             prior_cal: bool,
             cam_view: str,
-        ) -> Tuple[str, Dict[str, float], Dict[str, float], Optional[np.ndarray], str]:
-            return run_diagnosis(
+        ) -> Iterator[Tuple[str, Dict[str, float], Dict[str, float], Optional[np.ndarray], str, Any, Any]]:
+            yield from stream_diagnosis(
                 image=img,
                 age_approx=age,
                 age_is_missing=age_miss,
@@ -523,6 +608,8 @@ def build_demo(
                 {},
                 None,
                 default_status,
+                gr.update(visible=False),
+                gr.update(interactive=True, value="Analizuj przypadek"),
             )
 
         age_missing_cb.change(
@@ -552,7 +639,10 @@ def build_demo(
                 cnn_label,
                 gradcam_output,
                 status_banner,
+                results_row,
+                analyze_btn,
             ],
+            show_progress="minimal",
             concurrency_limit=1,
         )
 
@@ -576,6 +666,8 @@ def build_demo(
                 cnn_label,
                 gradcam_output,
                 status_banner,
+                results_row,
+                analyze_btn,
             ],
         )
 

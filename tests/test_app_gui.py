@@ -469,3 +469,46 @@ def test_gradio_blocks_build_and_diagnosis_callback(tmp_path: Path):
     assert len(fusion_probs) == len(DEFAULT_ISIC2024_IDDX2_CLASSES)
     assert len(cnn_probs) == len(DEFAULT_ISIC2024_IDDX2_CLASSES)
     assert cam is not None and cam.shape == (64, 64, 3)
+
+    # Strumieniowanie stanu UI: najpierw spinner + ukryte puste wykresy, potem odsłonięcie wyników
+    steps = list(
+        app.stream_diagnosis(
+            image=sample[0],
+            age_approx=sample[1],
+            age_is_missing=sample[2],
+            clin_size_long_diam_mm=sample[3],
+            sex=sample[4],
+            anatom_site_general=sample[5],
+            patient_lesion_count=sample[6],
+            architecture="densenet121",
+            gradcam_target=app.AUTO_GRADCAM_OPTION,
+            apply_prior_calibration=True,
+            gradcam_view_mode="Porównanie (Oryginał | Grad-CAM)",
+            registry=registry,
+        )
+    )
+    assert len(steps) == 2
+    assert "Trwa analiza przypadku" in steps[0][0]
+    assert steps[0][5]["visible"] is False
+    assert steps[1][5]["visible"] is True
+    assert "Poziom ryzyka onkologicznego" in steps[1][0]
+
+    # Brak obrazu -> brak spinnera i sekcja wykresów pozostaje ukryta
+    empty_steps = list(
+        app.stream_diagnosis(
+            image=None,
+            age_approx=55,
+            age_is_missing=False,
+            clin_size_long_diam_mm=5.0,
+            sex="female",
+            anatom_site_general="posterior torso",
+            patient_lesion_count=1,
+            architecture="densenet121",
+            gradcam_target=app.AUTO_GRADCAM_OPTION,
+            apply_prior_calibration=True,
+            gradcam_view_mode="Porównanie (Oryginał | Grad-CAM)",
+            registry=registry,
+        )
+    )
+    assert len(empty_steps) == 1
+    assert empty_steps[0][5]["visible"] is False
