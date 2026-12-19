@@ -160,6 +160,52 @@ CLINICAL_FORM_CSS = """
 .sc-clinical-slider .max_value {
     font-size: 0.72rem !important;
 }
+.sc-clinical-slider:has(input[disabled]) .tab-like-container,
+.sc-clinical-slider:has(input[disabled]) .slider_input_container {
+    opacity: 0.42 !important;
+}
+/* Zintegrowany przełącznik 'Wiek nieznany' bezpośrednio w nagłówku pola wieku */
+.sc-age-box {
+    position: relative !important;
+    gap: 0 !important;
+}
+.sc-age-box .sc-clinical-slider .head > label {
+    padding-right: 145px !important;
+}
+.sc-age-missing {
+    position: absolute !important;
+    top: 8px !important;
+    right: 12px !important;
+    z-index: 5 !important;
+    width: auto !important;
+    min-width: 0 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    border: none !important;
+    background: transparent !important;
+    box-shadow: none !important;
+}
+.sc-age-missing label {
+    display: inline-flex !important;
+    align-items: center !important;
+    gap: 6px !important;
+    padding: 3px 10px !important;
+    border-radius: 6px !important;
+    border: 1px solid #94a3b8 !important;
+    background: var(--background-fill-secondary, #f1f5f9) !important;
+    font-size: 0.80rem !important;
+    font-weight: 600 !important;
+    color: var(--body-text-color, #1e293b) !important;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04) !important;
+}
+.sc-age-missing label:hover {
+    border-color: var(--color-accent, #ea580c) !important;
+}
+.sc-age-missing label:has(input:checked) {
+    background: rgba(234, 88, 12, 0.12) !important;
+    border-color: var(--color-accent, #ea580c) !important;
+    color: var(--color-accent, #c2410c) !important;
+}
 </style>
 """
 
@@ -496,7 +542,7 @@ def build_demo(
                         height=305,
                     )
                 with gr.Column(scale=6):
-                    with gr.Row():
+                    with gr.Column(elem_classes=["sc-age-box"]):
                         age_slider = gr.Slider(
                             minimum=0,
                             maximum=110,
@@ -504,12 +550,12 @@ def build_demo(
                             step=1,
                             label="Wiek pacjenta [lata]",
                             elem_classes=["sc-clinical-slider"],
-                            scale=3,
                         )
                         age_missing_cb = gr.Checkbox(
                             value=False,
                             label="Wiek nieznany",
-                            scale=1,
+                            container=False,
+                            elem_classes=["sc-age-missing"],
                         )
                     with gr.Row():
                         diameter_slider = gr.Slider(
