@@ -64,7 +64,13 @@ DEFAULT_SUMMARY_PLACEHOLDER = (
     "</div>"
 )
 
-LOADING_SPINNER_HTML = (
+RESULTS_HEADER_HTML = (
+    '<div style="font-size:0.95rem;font-weight:600;margin:4px 0 8px 0;">'
+    "Wynik analizy"
+    "</div>"
+)
+
+LOADING_SPINNER_HTML = RESULTS_HEADER_HTML + (
     "<style>@keyframes sc-spin { to { transform: rotate(360deg); } }</style>"
     '<div style="display:flex;align-items:center;gap:12px;'
     "border:1px solid var(--border-color-primary, #e5e7eb);"
@@ -588,6 +594,7 @@ def stream_diagnosis(
         registry=registry,
     )
     has_results = cam_image is not None and bool(fusion_probs)
+    rendered_summary = "" if image is None else (RESULTS_HEADER_HTML + summary_md)
     ready_after = is_case_ready_for_analysis(
         image=image,
         age_approx=age_approx,
@@ -598,7 +605,7 @@ def stream_diagnosis(
         patient_lesion_count=patient_lesion_count,
     )
     yield (
-        summary_md,
+        rendered_summary,
         fusion_probs,
         cnn_probs,
         cam_image,
@@ -734,8 +741,8 @@ def build_demo(
                     label="Klasa docelowa mapy Grad-CAM",
                 )
 
-        # 2. ŚRODEK: Raport z analizy na pełną szerokość (sekcja wyników ukryta dopóki brak analizy)
-        summary_output = _html_component(DEFAULT_SUMMARY_PLACEHOLDER)
+        # 2. ŚRODEK: Raport z analizy na pełną szerokość (całkowicie ukryty dopóki brak analizy)
+        summary_output = _html_component("")
 
         with gr.Row(visible=False) as results_row:
             with gr.Column(scale=5):
@@ -810,7 +817,7 @@ def build_demo(
                 1,
                 resolved_default_arch,
                 AUTO_GRADCAM_OPTION,
-                DEFAULT_SUMMARY_PLACEHOLDER,
+                "",
                 {},
                 {},
                 None,
