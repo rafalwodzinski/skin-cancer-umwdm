@@ -58,9 +58,9 @@ DEFAULT_GRADCAM_VIEW = "Porównanie (Oryginał | Grad-CAM)"
 DEFAULT_SUMMARY_PLACEHOLDER = (
     '<div style="border:1px dashed var(--border-color-primary, #d1d5db);'
     'border-radius:8px;padding:14px 18px;font-size:0.88rem;opacity:0.78;">'
-    "Wgraj obraz dermatoskopowy u góry lub wybierz gotowy wiersz z sekcji "
-    "<strong>Przykłady pacjentów</strong> na dole strony, a następnie kliknij "
-    "<strong>Analizuj przypadek</strong>."
+    "Wgraj obraz dermatoskopowy oraz uzupełnij wymagane pola wywiadu powyżej "
+    "(lub wybierz gotowy wiersz z sekcji <strong>Przykłady pacjentów</strong> na dole strony), "
+    "aby odblokować przycisk <strong>Analizuj przypadek</strong>."
     "</div>"
 )
 
@@ -243,6 +243,12 @@ CLINICAL_FORM_CSS = """
     flex: 1 1 auto !important;
     height: 100% !important;
 }
+/* Wyraźne wyszarzenie nieaktywnego przycisku Analizuj przypadek */
+button.sc-analyze-btn[disabled] {
+    opacity: 0.45 !important;
+    filter: grayscale(0.6) !important;
+    cursor: not-allowed !important;
+}
 </style>
 """
 
@@ -368,6 +374,41 @@ class EngineRegistry:
                     allow_demo_fallback=self.allow_demo_fallback,
                 )
             return self._engines[arch]
+
+
+def is_case_ready_for_analysis(
+    image: Any,
+    age_approx: Optional[float],
+    age_is_missing: bool,
+    clin_size_long_diam_mm: Optional[float],
+    sex: Optional[str],
+    anatom_site_general: Optional[str],
+    patient_lesion_count: Optional[Union[int, float]],
+) -> bool:
+    """Sprawdza, czy wszystkie wymagane pola przypadku (obraz + wywiad) są uzupełnione."""
+    if image is None:
+        return False
+    if not bool(age_is_missing):
+        if age_approx is None:
+            return False
+        try:
+            age_val = float(age_approx)
+        except (TypeError, ValueError):
+            return False
+        if not (0.0 <= age_val <= 110.0):
+            return False
+    try:
+        if clin_size_long_diam_mm is None or float(clin_size_long_diam_mm) <= 0.0:
+            return False
+        if patient_lesion_count is None or int(patient_lesion_count) < 1:
+            return False
+    except (TypeError, ValueError):
+        return False
+    if not str(sex or "").strip():
+        return False
+    if not str(anatom_site_general or "").strip():
+        return False
+    return True
 
 
 def _normalize_site_input(site_value: str) -> str:
@@ -547,6 +588,15 @@ def stream_diagnosis(
         registry=registry,
     )
     has_results = cam_image is not None and bool(fusion_probs)
+    ready_after = is_case_ready_for_analysis(
+        image=image,
+        age_approx=age_approx,
+        age_is_missing=age_is_missing,
+        clin_size_long_diam_mm=clin_size_long_diam_mm,
+        sex=sex,
+        anatom_site_general=anatom_site_general,
+        patient_lesion_count=patient_lesion_count,
+    )
     yield (
         summary_md,
         fusion_probs,
@@ -554,7 +604,7 @@ def stream_diagnosis(
         cam_image,
         status_md,
         gr.update(visible=has_results),
-        gr.update(interactive=True, value="Analizuj przypadek"),
+        gr.update(interactive=ready_after, value="Analizuj przypadek"),
     )
 
 
@@ -652,12 +702,12 @@ def build_demo(
                     with gr.Row():
                         sex_input = gr.Dropdown(
                             choices=list(SEX_CHOICES),
-                            value="female",
+                            value=None,
                             label="Płeć pacjenta",
                         )
                         site_input = gr.Dropdown(
                             choices=list(SITE_CHOICES),
-                            value="posterior torso",
+                            value=None,
                             label="Lokalizacja anatomiczna",
                         )
 
@@ -666,6 +716,8 @@ def build_demo(
                 "Analizuj przypadek",
                 variant="primary",
                 scale=4,
+                interactive=False,
+                elem_classes=["sc-analyze-btn"],
             )
             clear_btn = gr.Button("Wyczyść", variant="secondary", scale=1)
 
@@ -753,8 +805,8 @@ def build_demo(
                 gr.update(value=55, interactive=True),
                 False,
                 5.0,
-                "female",
-                "posterior torso",
+                None,
+                None,
                 1,
                 resolved_default_arch,
                 AUTO_GRADCAM_OPTION,
@@ -764,7 +816,45 @@ def build_demo(
                 None,
                 default_status,
                 gr.update(visible=False),
-                gr.update(interactive=True, value="Analizuj przypadek"),
+                gr.update(interactive=False, value="Analizuj przypadek"),
+            )
+
+        required_inputs = [
+            image_input,
+            age_slider,
+            age_missing_cb,
+            diameter_slider,
+            sex_input,
+            site_input,
+            lesion_count_slider,
+        ]
+
+        def _update_analyze_button_state(
+            img: Any,
+            age: Optional[float],
+            age_miss: bool,
+            diam: Optional[float],
+            sex_val: Optional[str],
+            site_val: Optional[str],
+            lesion_cnt: Optional[Union[int, float]],
+        ) -> Any:
+            ready = is_case_ready_for_analysis(
+                image=img,
+                age_approx=age,
+                age_is_missing=age_miss,
+                clin_size_long_diam_mm=diam,
+                sex=sex_val,
+                anatom_site_general=site_val,
+                patient_lesion_count=lesion_cnt,
+            )
+            return gr.update(interactive=ready)
+
+        for req_comp in required_inputs:
+            req_comp.change(
+                fn=_update_analyze_button_state,
+                inputs=required_inputs,
+                outputs=[analyze_btn],
+                show_progress="hidden",
             )
 
         age_example_proxy.change(

@@ -544,3 +544,17 @@ def test_example_table_has_single_age_column_with_images_and_number_or_unknown(t
     )
     registered_types = {comp["type"] for comp in demo.config["components"]}
     assert {"dataset", "image", "textbox", "dropdown", "slider"}.issubset(registered_types)
+
+
+def test_analyze_button_requires_complete_case_inputs():
+    dummy_img = np.zeros((32, 32, 3), dtype=np.uint8)
+    # Brak zdjęcia / brak płci / brak lokalizacji -> nieaktywny
+    assert not app.is_case_ready_for_analysis(None, 55, False, 5.0, "female", "head/neck", 1)
+    assert not app.is_case_ready_for_analysis(dummy_img, 55, False, 5.0, None, "head/neck", 1)
+    assert not app.is_case_ready_for_analysis(dummy_img, 55, False, 5.0, "female", None, 1)
+    assert not app.is_case_ready_for_analysis(dummy_img, None, False, 5.0, "female", "head/neck", 1)
+    assert not app.is_case_ready_for_analysis(dummy_img, 55, False, 0.0, "female", "head/neck", 1)
+
+    # Komplet pól (z wiekiem lub z zaznaczonym 'Wiek nieznany') -> aktywny
+    assert app.is_case_ready_for_analysis(dummy_img, 55, False, 5.0, "female", "head/neck", 1)
+    assert app.is_case_ready_for_analysis(dummy_img, None, True, 5.0, "unknown", "unknown", 1)
