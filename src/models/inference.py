@@ -19,6 +19,7 @@ informując użytkownika o braku wytrenowanych artefaktów.
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import os
@@ -323,82 +324,138 @@ def format_clinical_summary_markdown(
     result: PredictionResult,
     metadata: ClinicalMetadata,
 ) -> str:
-    """Buduje zwięzłą, spójną klinicznie kartę podsumowania wyniku dla lekarza w formacie Markdown."""
+    """Buduje czytelną, zwartą kartę kliniczną HTML/Markdown z kluczowymi wskaźnikami (KPI)."""
     level, recommendation = classify_risk_level(
         result.malignant_raw_probability,
         threshold=result.malignant_threshold,
     )
-    badge = {
-        "WYSOKIE RYZYKO": "🔴",
-        "PODWYŻSZONE RYZYKO": "🟡",
-        "NISKIE RYZYKO": "🟢",
-    }.get(level, "⚪")
+    palette = {
+        "WYSOKIE RYZYKO": ("#b91c1c", "rgba(185, 28, 28, 0.10)"),
+        "PODWYŻSZONE RYZYKO": ("#b45309", "rgba(180, 83, 9, 0.10)"),
+        "NISKIE RYZYKO": ("#15803d", "rgba(21, 128, 61, 0.10)"),
+    }
+    accent_color, pill_bg = palette.get(level, ("#4b5563", "rgba(75, 85, 99, 0.10)"))
 
-    age_str = "brak danych" if metadata.normalized_age() is None else f"{metadata.normalized_age():.0f} lat"
+    age_str = (
+        "wiek nieznany"
+        if metadata.normalized_age() is None
+        else f"{metadata.normalized_age():.0f} lat"
+    )
     norm_sex = metadata.normalized_sex()
-    sex_str = SEX_DISPLAY_PL.get(norm_sex, norm_sex) if norm_sex else "brak danych"
+    sex_str = SEX_DISPLAY_PL.get(norm_sex, norm_sex) if norm_sex else "płeć nieznana"
     norm_site = metadata.normalized_site()
-    site_str = SITE_DISPLAY_PL.get(norm_site, norm_site) if norm_site else "brak danych"
+    site_str = SITE_DISPLAY_PL.get(norm_site, norm_site) if norm_site else "lokalizacja nieznana"
     diam_str = f"{metadata.normalized_diameter():.1f} mm"
+    lesion_cnt = max(1, int(metadata.patient_lesion_count))
 
     fusion_source = (
-        "Late Fusion (`.joblib`)"
+        "Late Fusion (.joblib)"
         if result.used_meta_classifier
-        else "Demonstracyjna fuzja heurystyczna (brak `.joblib`)"
+        else "fuzja heurystyczna (brak .joblib)"
     )
-    cal_note = "tak" if result.prior_calibration_applied else "nie"
 
-    lines = [
-        f"### {badge} Poziom ryzyka onkologicznego: **{level}**",
-        "",
-        f"- **Rekomendacja pomocnicza:** {recommendation}",
-        f"- **Dominująca klasa a posteriori (Fuzja):** **{result.top_display_label}** (`{result.top_probability * 100:.1f}%`)",
-        f"- **Łączne ryzyko nowotworu złośliwego (MEL + BCC + SCC):** "
-        f"**`{result.malignant_raw_probability * 100:.2f}%`** "
-        f"(próg alarmowy ISIC 2024: `{result.malignant_threshold * 100:.1f}%`, "
-        f"samo CNN: `{result.malignant_cnn_probability * 100:.2f}%`)",
-    ]
+    esc_level = html.escape(level)
+    esc_rec = html.escape(recommendation)
+    esc_top = html.escape(result.top_display_label)
+    esc_cam = html.escape(result.gradcam_target_label)
+    esc_arch = html.escape(result.architecture)
+    esc_fusion_src = html.escape(fusion_source)
+    esc_patient = html.escape(
+        f"{age_str}, {sex_str} · zmiana {diam_str} ({site_str}, liczba zmian: {lesion_cnt})"
+    )
 
+    prior_snippet = ""
     if result.prior_calibration_applied and result.calibrated_top_display_label:
-        lines.append(
-            f"- **Wskazanie po korekcie priora MCC (Optuna `scale={result.prior_scale_used:.4f}`):** "
-            f"`{result.calibrated_top_display_label}` "
-            f"(ważony indeks decyzyjny: `{result.calibrated_top_score * 100:.1f}%` — "
-            "korekta niezbalansowania pod klasy mniejszościowe, nie prawdopodobieństwo kliniczne)"
+        esc_cal_label = html.escape(result.calibrated_top_display_label)
+        prior_snippet = (
+            f" · Wskazanie MCC po korekcie priora (scale={result.prior_scale_used:.4f}): "
+            f"<strong>{esc_cal_label}</strong> ({result.calibrated_top_score * 100:.1f}%)"
         )
 
-    lines.extend(
-        [
-            f"- **Profil pacjenta:** wiek `{age_str}`, płeć `{sex_str}`, średnica `{diam_str}`, "
-            f"lokalizacja `{site_str}`, liczba zmian pacjenta: `{max(1, int(metadata.patient_lesion_count))}`",
-            f"- **Aktywny potok:** `{result.architecture}` + {fusion_source} "
-            f"(kalibracja klasy dominującej: `{cal_note}`)",
-            f"- **Mapa Grad-CAM dla klasy:** `{result.gradcam_target_label}`",
-        ]
-    )
-
+    demo_strip = ""
     if result.is_demo_mode:
-        demo_header = (
-            "> ⚠️ **Tryb częściowy (brak części artefaktów):** "
+        mode_title = (
+            "Tryb częściowy (brak części artefaktów)"
             if (result.cnn_is_demo != result.meta_is_demo)
-            else "> ⚠️ **Tryb demonstracyjny:** "
+            else "Tryb demonstracyjny"
         )
-        lines.extend(
-            [
-                "",
-                demo_header
-                + "nie wykryto pełnego zestawu wag wytrenowanych na ISIC 2024 — "
-                "wyniki służą weryfikacji interfejsu i działania potoku XAI.",
-            ]
+        demo_strip = (
+            '<div style="margin-top:10px;padding:7px 10px;border-radius:6px;'
+            'background:rgba(180,83,9,0.09);border:1px solid rgba(180,83,9,0.28);'
+            'font-size:0.82rem;line-height:1.4;">'
+            f"<strong>{html.escape(mode_title)}:</strong> brak pełnego zestawu wag ISIC 2024 — "
+            "prezentowane wartości mają wyłącznie charakter poglądowy."
+            "</div>"
         )
 
+    details_block = ""
     if result.warnings:
-        lines.append("")
-        lines.append("> ℹ️ **Uwagi potoku wnioskowania:**")
-        for note in result.warnings:
-            lines.append(f"> - {note}")
+        items_html = "".join(
+            f"<li style='margin:2px 0;'>{html.escape(note)}</li>" for note in result.warnings
+        )
+        details_block = (
+            '<details style="margin-top:8px;font-size:0.80rem;opacity:0.88;">'
+            "<summary style='cursor:pointer;user-select:none;font-weight:500;'>"
+            "Szczegóły techniczne potoku i wektora cech"
+            "</summary>"
+            f"<ul style='margin:6px 0 2px 18px;padding:0;'>{items_html}</ul>"
+            "</details>"
+        )
 
-    return "\n".join(lines)
+    return (
+        f'<div style="border:1px solid var(--border-color-primary, #e5e7eb);'
+        f"border-left:4px solid {accent_color};border-radius:8px;padding:14px 16px;"
+        'background:var(--background-fill-primary, #ffffff);">'
+        '<div style="display:flex;justify-content:space-between;align-items:center;'
+        'flex-wrap:wrap;gap:8px;">'
+        "<div>"
+        '<div style="font-size:0.74rem;text-transform:uppercase;letter-spacing:0.04em;'
+        'opacity:0.68;">Poziom ryzyka onkologicznego</div>'
+        f'<div style="font-size:1.12rem;font-weight:700;color:{accent_color};margin-top:1px;">'
+        f"{esc_level}</div>"
+        "</div>"
+        f'<div style="padding:5px 10px;border-radius:6px;background:{pill_bg};'
+        f'color:{accent_color};font-size:0.84rem;font-weight:600;">{esc_rec}</div>'
+        "</div>"
+        '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));'
+        'gap:10px;margin-top:12px;">'
+        '<div style="padding:9px 11px;border-radius:6px;'
+        'background:var(--background-fill-secondary, #f9fafb);'
+        'border:1px solid var(--border-color-primary, #e5e7eb);">'
+        '<div style="font-size:0.75rem;opacity:0.72;">Rozpoznanie wiodące (Late Fusion)</div>'
+        f'<div style="font-size:0.95rem;font-weight:600;margin-top:2px;">{esc_top}</div>'
+        f'<div style="font-size:0.82rem;opacity:0.80;margin-top:1px;">'
+        f"Prawdopodobieństwo: <strong>{result.top_probability * 100:.1f}%</strong></div>"
+        "</div>"
+        '<div style="padding:9px 11px;border-radius:6px;'
+        'background:var(--background-fill-secondary, #f9fafb);'
+        'border:1px solid var(--border-color-primary, #e5e7eb);">'
+        '<div style="font-size:0.75rem;opacity:0.72;">Ryzyko złośliwości (MEL + BCC + SCC)</div>'
+        f'<div style="font-size:1.10rem;font-weight:700;margin-top:2px;">'
+        f"{result.malignant_raw_probability * 100:.2f}%</div>"
+        f'<div style="font-size:0.78rem;opacity:0.75;margin-top:1px;">'
+        f"Próg przesiewowy: {result.malignant_threshold * 100:.1f}%</div>"
+        "</div>"
+        '<div style="padding:9px 11px;border-radius:6px;'
+        'background:var(--background-fill-secondary, #f9fafb);'
+        'border:1px solid var(--border-color-primary, #e5e7eb);">'
+        '<div style="font-size:0.75rem;opacity:0.72;">Samo CNN (tylko obraz)</div>'
+        f'<div style="font-size:1.10rem;font-weight:700;margin-top:2px;">'
+        f"{result.malignant_cnn_probability * 100:.2f}%</div>"
+        '<div style="font-size:0.78rem;opacity:0.75;margin-top:1px;">'
+        "Suma klas złośliwych bez kliniki</div>"
+        "</div>"
+        "</div>"
+        '<div style="margin-top:10px;padding-top:8px;'
+        'border-top:1px solid var(--border-color-primary, #e5e7eb);'
+        'font-size:0.81rem;opacity:0.82;line-height:1.45;">'
+        f"Pacjent: {esc_patient} · Mapa Grad-CAM: <strong>{esc_cam}</strong> · "
+        f"Model: {esc_arch} + {esc_fusion_src}{prior_snippet}"
+        "</div>"
+        f"{demo_strip}"
+        f"{details_block}"
+        "</div>"
+    )
 
 
 def load_canonical_class_names(
@@ -846,9 +903,9 @@ class DiagnosticInferenceEngine:
         model.eval()
         self.cnn_is_demo = True
         self.warnings.append(
-            f"Brak lokalnego checkpointu CNN (`{self.architecture}`) w `{self.models_dir}` — "
-            "aktywowano wagi demonstracyjne. Pobierz artefakty komendą "
-            "`python src/utils/artifact_sync.py --download`."
+            f"Brak lokalnego checkpointu CNN ({self.architecture}) — "
+            "aktywowano inicjalizację demonstracyjną (pobieranie wag: "
+            "python src/utils/artifact_sync.py --download)."
         )
         return model
 
@@ -874,12 +931,12 @@ class DiagnosticInferenceEngine:
 
         self.meta_is_demo = True
         expected_hint = (
-            "`meta_classifier_best.joblib`"
+            "meta_classifier_best.joblib"
             if self.architecture == "densenet121"
-            else "`efficientnet_b4/late_fusion/meta_classifier_best.joblib`"
+            else "efficientnet_b4/late_fusion/meta_classifier_best.joblib"
         )
         self.warnings.append(
-            f"Brak dedykowanego meta-klasyfikatora {expected_hint} dla `{self.architecture}` — "
+            f"Brak meta-klasyfikatora ({expected_hint}) dla {self.architecture} — "
             "używana jest demonstracyjna fuzja heurystyczna."
         )
         return None
@@ -1032,7 +1089,7 @@ class DiagnosticInferenceEngine:
             call_warnings.append(
                 f"Formularz obejmuje 5 cech klinicznych — nieobserwowane cechy morfometryczne "
                 f"3D-TBP ({imputed_tbp}) uzupełniono medianą populacyjną potoku, a cechy "
-                f"wewnątrzpacjenckie `*_pat_z` ({neutral_pat_z}) przyjęto jako neutralne `0.0`."
+                f"wewnątrzpacjenckie *_pat_z ({neutral_pat_z}) przyjęto jako neutralne 0.0."
             )
 
         return PredictionResult(

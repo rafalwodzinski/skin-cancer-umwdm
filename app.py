@@ -18,6 +18,7 @@ Uruchomienie lokalne:
 from __future__ import annotations
 
 import argparse
+import html
 import logging
 import os
 import sys
@@ -54,8 +55,12 @@ logger = logging.getLogger(__name__)
 AUTO_GRADCAM_OPTION = "Automatyczna (top predykcja)"
 DEFAULT_GRADCAM_VIEW = "Porównanie (Oryginał | Grad-CAM)"
 DEFAULT_SUMMARY_PLACEHOLDER = (
-    "Wgraj zdjęcie zmiany skórnej lub wybierz przypadek z sekcji "
-    "**Przykłady pacjentów** i kliknij **Analizuj zmianę**."
+    '<div style="border:1px dashed var(--border-color-primary, #d1d5db);'
+    'border-radius:8px;padding:16px 18px;font-size:0.88rem;opacity:0.78;">'
+    "Wgraj obraz dermatoskopowy po lewej stronie lub wybierz gotowy wiersz z tabeli "
+    "<strong>Przykłady pacjentów</strong> poniżej, a następnie kliknij "
+    "<strong>Analizuj przypadek</strong>."
+    "</div>"
 )
 
 GRADCAM_TARGET_CHOICES = [
@@ -165,27 +170,43 @@ def _normalize_sex_input(sex_value: str) -> str:
 
 
 def format_status_banner(engine: DiagnosticInferenceEngine) -> str:
-    """Formatuje pasek statusu aktywnego modelu, urządzenia oraz trybu (wagi vs częściowy vs demo)."""
-    cnn_status = (
-        f"`{engine.cnn_weights_path.name}`"
-        if engine.cnn_weights_path is not None and not engine.cnn_is_demo
-        else "brak (tryb demo)"
-    )
-    meta_status = (
-        f"`{engine.meta_model_path.name}`"
-        if engine.meta_model_path is not None and not engine.meta_is_demo
-        else "brak (fuzja demo)"
-    )
+    """Formatuje zwięzły, nieprzeładowany pasek stanu aktywnego potoku i urządzenia."""
     if not engine.is_demo_mode:
-        mode_badge = "✅ **Wytrenowane wagi ISIC 2024**"
+        badge_text = "Wagi ISIC 2024 aktywne"
+        badge_style = "background:rgba(21,128,61,0.12);color:#15803d;border:1px solid rgba(21,128,61,0.28);"
     elif engine.cnn_is_demo != engine.meta_is_demo:
-        mode_badge = "⚠️ **Tryb częściowy (brak części artefaktów)**"
+        badge_text = "Tryb częściowy"
+        badge_style = "background:rgba(180,83,9,0.12);color:#b45309;border:1px solid rgba(180,83,9,0.28);"
     else:
-        mode_badge = "⚠️ **Tryb demonstracyjny**"
+        badge_text = "Tryb demonstracyjny"
+        badge_style = "background:rgba(180,83,9,0.10);color:#b45309;border:1px solid rgba(180,83,9,0.25);"
 
+    cnn_label = (
+        engine.cnn_weights_path.name
+        if engine.cnn_weights_path is not None and not engine.cnn_is_demo
+        else f"{engine.architecture} (demo)"
+    )
+    fusion_label = (
+        engine.meta_model_path.name
+        if engine.meta_model_path is not None and not engine.meta_is_demo
+        else "fuzja heurystyczna"
+    )
+    pill_common = (
+        "display:inline-block;padding:2px 9px;border-radius:999px;font-size:0.77rem;font-weight:500;"
+    )
+    neutral_pill = (
+        pill_common
+        + "background:var(--background-fill-secondary, #f3f4f6);"
+        "border:1px solid var(--border-color-primary, #e5e7eb);"
+    )
     return (
-        f"{mode_badge} | Architektura: `{engine.architecture}` | Urządzenie: `{engine.device}` | "
-        f"CNN: {cnn_status} | Meta-klasyfikator: {meta_status}"
+        '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:2px 0 4px 0;">'
+        f'<span style="{pill_common}{badge_style}">{html.escape(badge_text)}</span>'
+        f'<span style="{neutral_pill}">Architektura: {html.escape(engine.architecture)}</span>'
+        f'<span style="{neutral_pill}">CNN: {html.escape(cnn_label)}</span>'
+        f'<span style="{neutral_pill}">Stacker: {html.escape(fusion_label)}</span>'
+        f'<span style="{neutral_pill}">Urządzenie: {html.escape(str(engine.device))}</span>'
+        "</div>"
     )
 
 
@@ -214,16 +235,19 @@ def run_diagnosis(
     except Exception as exc:
         logger.warning("Błąd inicjalizacji silnika wnioskowania (%s): %s", architecture, exc)
         return (
-            f"### ❌ Błąd inicjalizacji modelu\n\nNie udało się załadować potoku `{architecture}`: `{exc}`",
+            '<div style="border:1px solid rgba(185,28,28,0.35);border-left:4px solid #b91c1c;'
+            'border-radius:8px;padding:12px 14px;font-size:0.86rem;">'
+            f"<strong>Błąd inicjalizacji modelu:</strong> nie udało się załadować potoku "
+            f"<code>{html.escape(str(architecture))}</code> ({html.escape(str(exc))}).</div>",
             {},
             {},
             None,
-            "⚠️ **Błąd ładowania modelu**",
+            "Błąd ładowania modelu",
         )
 
     if image is None:
         return (
-            "### ℹ️ Wgraj obraz dermatoskopowy lub wybierz gotowy przypadek z sekcji **Przykłady pacjentów** poniżej.",
+            DEFAULT_SUMMARY_PLACEHOLDER,
             {},
             {},
             None,
@@ -252,8 +276,10 @@ def run_diagnosis(
     except Exception as exc:
         logger.warning("Błąd walidacji lub wnioskowania dla obrazu: %s", exc)
         return (
-            f"### ❌ Błąd walidacji obrazu lub wnioskowania\n\n"
-            f"Nie udało się przetworzyć przekazanego obrazu: `{exc}`",
+            '<div style="border:1px solid rgba(185,28,28,0.35);border-left:4px solid #b91c1c;'
+            'border-radius:8px;padding:12px 14px;font-size:0.86rem;">'
+            "<strong>Błąd walidacji obrazu:</strong> nie udało się przetworzyć przekazanego pliku "
+            f"({html.escape(str(exc))}).</div>",
             {},
             {},
             None,
@@ -318,64 +344,68 @@ def build_demo(
     example_rows = load_gradio_examples(examples_dir)
 
     with gr.Blocks(
-        title="Skin Cancer Diagnostic Panel — Late Fusion & Grad-CAM",
+        title="Ocena zmian skórnych — Late Fusion i Grad-CAM",
     ) as demo:
         gr.Markdown(
-            """
-            # 🩺 Interaktywny Panel Diagnostyczny Zmian Skórnych (ISIC 2024)
-            **Multimodalna fuzja obrazu dermatoskopowego (CNN) i metadanych pacjenta (Late Fusion) z wyjaśnialnością Grad-CAM.**
-
-            > ⚕️ *Uwaga kliniczna: narzędzie ma charakter badawczo-edukacyjny (wspomaganie decyzji). Nie stanowi wyrobu medycznego ani nie zastępuje konsultacji dermatologicznej.*
-            """
+            '<div style="display:flex;justify-content:space-between;align-items:baseline;'
+            'flex-wrap:wrap;gap:8px;padding-bottom:2px;">'
+            "<div>"
+            '<div style="font-size:1.30rem;font-weight:700;letter-spacing:-0.01em;">'
+            "Ocena zmian skórnych — Late Fusion i Grad-CAM"
+            "</div>"
+            '<div style="font-size:0.84rem;opacity:0.74;margin-top:2px;">'
+            "System badawczy wspomagania decyzji dermatoskopowej (ISIC 2024). "
+            "Narzędzie nie stanowi wyrobu medycznego i nie zastępuje oceny klinicznej."
+            "</div>"
+            "</div>"
+            "</div>"
         )
 
         status_banner = gr.Markdown(format_status_banner(initial_engine))
 
         with gr.Tabs():
-            with gr.Tab("🔬 Panel diagnostyczny"):
+            with gr.Tab("Panel diagnostyczny"):
                 with gr.Row():
                     with gr.Column(scale=5):
-                        gr.Markdown("### 1. Obraz zmiany i wywiad kliniczny")
-                        image_input = gr.Image(
-                            label="Zdjęcie dermatoskopowe zmiany skórnej",
-                            type="pil",
-                            height=280,
-                        )
-                        with gr.Row():
-                            age_slider = gr.Slider(
-                                minimum=15,
-                                maximum=95,
-                                value=55,
-                                step=1,
-                                label="Wiek pacjenta [lata]",
+                        with gr.Group():
+                            image_input = gr.Image(
+                                label="Obraz dermatoskopowy",
+                                type="pil",
+                                height=250,
                             )
+                            with gr.Row():
+                                age_slider = gr.Slider(
+                                    minimum=15,
+                                    maximum=95,
+                                    value=55,
+                                    step=1,
+                                    label="Wiek pacjenta [lata]",
+                                )
+                                diameter_slider = gr.Slider(
+                                    minimum=0.5,
+                                    maximum=30.0,
+                                    value=5.0,
+                                    step=0.1,
+                                    label="Najdłuższa średnica zmiany [mm]",
+                                )
+                            with gr.Row():
+                                sex_input = gr.Dropdown(
+                                    choices=list(SEX_CHOICES),
+                                    value="female",
+                                    label="Płeć pacjenta",
+                                )
+                                site_input = gr.Dropdown(
+                                    choices=list(SITE_CHOICES),
+                                    value="posterior torso",
+                                    label="Lokalizacja anatomiczna",
+                                )
                             age_missing_cb = gr.Checkbox(
                                 value=False,
-                                label="Brak wieku",
-                            )
-
-                        diameter_slider = gr.Slider(
-                            minimum=0.5,
-                            maximum=30.0,
-                            value=5.0,
-                            step=0.1,
-                            label="Najdłuższa średnica zmiany [mm]",
-                        )
-
-                        with gr.Row():
-                            sex_input = gr.Radio(
-                                choices=list(SEX_CHOICES),
-                                value="female",
-                                label="Płeć pacjenta",
-                            )
-                            site_input = gr.Dropdown(
-                                choices=list(SITE_CHOICES),
-                                value="posterior torso",
-                                label="Lokalizacja anatomiczna",
+                                label="Wiek nieznany (brak danych w wywiadzie)",
                             )
 
                         with gr.Accordion(
-                            "Opcje zaawansowane (kontekst pacjenta, architektura i XAI)",
+                            "Parametry zaawansowane (kontekst pacjenta, architektura i Grad-CAM)",
                             open=False,
                         ):
                             lesion_count_slider = gr.Slider(
@@ -385,55 +415,55 @@ def build_demo(
                                 step=1,
                                 label="Liczba ocenianych zmian u pacjenta",
                             )
-                            architecture_dropdown = gr.Dropdown(
-                                choices=list(SUPPORTED_ARCHITECTURES),
-                                value=resolved_default_arch,
-                                label="Architektura CNN",
-                            )
-                            gradcam_target_dropdown = gr.Dropdown(
-                                choices=GRADCAM_TARGET_CHOICES,
-                                value=AUTO_GRADCAM_OPTION,
-                                label="Klasa docelowa mapy Grad-CAM",
-                            )
+                            with gr.Row():
+                                architecture_dropdown = gr.Dropdown(
+                                    choices=list(SUPPORTED_ARCHITECTURES),
+                                    value=resolved_default_arch,
+                                    label="Architektura CNN",
+                                )
+                                gradcam_target_dropdown = gr.Dropdown(
+                                    choices=GRADCAM_TARGET_CHOICES,
+                                    value=AUTO_GRADCAM_OPTION,
+                                    label="Klasa docelowa Grad-CAM",
+                                )
                             gradcam_view_radio = gr.Radio(
                                 choices=[
                                     DEFAULT_GRADCAM_VIEW,
                                     "Sama nakładka Grad-CAM",
                                 ],
                                 value=DEFAULT_GRADCAM_VIEW,
-                                label="Widok mapy cieplnej",
+                                label="Tryb podglądu mapy aktywacji",
                             )
                             prior_calibration_cb = gr.Checkbox(
                                 value=True,
-                                label="Korekta priora MCC dla klas mniejszościowych i auto-Grad-CAM (Optuna)",
+                                label="Korekta priora MCC dla klas mniejszościowych i auto-Grad-CAM",
                             )
 
                         with gr.Row():
                             analyze_btn = gr.Button(
-                                "Analizuj zmianę (Late Fusion + Grad-CAM)",
+                                "Analizuj przypadek",
                                 variant="primary",
+                                scale=3,
                             )
-                            clear_btn = gr.Button("Wyczyść", variant="secondary")
+                            clear_btn = gr.Button("Wyczyść", variant="secondary", scale=1)
 
-                    with gr.Column(scale=6):
-                        gr.Markdown("### 2. Wynik multimodalnej fuzji i mapa Grad-CAM")
+                    with gr.Column(scale=7):
                         summary_output = gr.Markdown(DEFAULT_SUMMARY_PLACEHOLDER)
                         gradcam_output = gr.Image(
-                            label="Mapa cieplna Grad-CAM (obszary decyzyjne sieci CNN)",
+                            label="Wizualizacja obszarów decyzyjnych (Grad-CAM)",
                             type="numpy",
-                            height=260,
+                            height=255,
                         )
                         with gr.Row():
                             fusion_label = gr.Label(
-                                num_top_classes=7,
-                                label="Predykcja Late Fusion — prawdopodobieństwa a posteriori (Obraz + Klinika)",
+                                num_top_classes=5,
+                                label="Late Fusion (obraz + wywiad kliniczny)",
                             )
                             cnn_label = gr.Label(
-                                num_top_classes=7,
-                                label="Predykcja bazowa CNN (Tylko obraz)",
+                                num_top_classes=5,
+                                label="Sieć CNN (tylko obraz)",
                             )
 
-                gr.Markdown("### 3. Przykłady pacjentów")
                 gr.Examples(
                     examples=example_rows,
                     inputs=[
@@ -445,10 +475,10 @@ def build_demo(
                         site_input,
                         lesion_count_slider,
                     ],
-                    label="Kliknij przypadek, aby załadować obraz i metadane kliniczne",
+                    label="Przykłady pacjentów — kliknij wiersz, aby wczytać dane do formularza",
                 )
 
-            with gr.Tab("📊 Metryki i ograniczenia modelu"):
+            with gr.Tab("Metryki i ograniczenia modelu"):
                 gr.Markdown(MODEL_CARD_MARKDOWN)
 
         def _predict_callback(

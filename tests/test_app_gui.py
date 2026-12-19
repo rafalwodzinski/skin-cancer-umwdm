@@ -301,7 +301,7 @@ def test_inference_engine_with_real_checkpoints_and_prior_consistency(tmp_path: 
     assert sum(res_cal.prior_adjusted_probabilities.values()) == pytest.approx(1.0, abs=1e-5)
 
     summary_md = format_clinical_summary_markdown(res_cal, meta)
-    assert "Late Fusion (`.joblib`)" in summary_md
+    assert "Late Fusion (.joblib)" in summary_md
     assert "3D-TBP (2)" in summary_md
     assert "Tryb demonstracyjny" not in summary_md
 
