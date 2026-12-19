@@ -522,7 +522,7 @@ def build_demo(
                         )
                         lesion_count_slider = gr.Slider(
                             minimum=1,
-                            maximum=50,
+                            maximum=2000,
                             value=1,
                             step=1,
                             label="Liczba zmian u pacjenta",
