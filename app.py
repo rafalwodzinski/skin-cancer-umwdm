@@ -49,7 +49,11 @@ from src.models.inference import (
     DiagnosticInferenceEngine,
     format_clinical_summary_markdown,
 )
-from src.utils.demo_examples import DEFAULT_EXAMPLES_DIR, load_gradio_examples
+from src.utils.demo_examples import (
+    DEFAULT_EXAMPLES_DIR,
+    DEFAULT_PATIENT_EXAMPLES,
+    load_gradio_examples,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -267,8 +271,8 @@ SITE_CHOICES: Tuple[Tuple[str, str], ...] = tuple(
     (label, key) for key, label in SITE_LABELS.items()
 )
 
-EXAMPLE_TABLE_HEADERS = ["Obraz", "Wiek", "Średnica [mm]", "Płeć", "Lokalizacja", "Liczba zmian"]
-EXAMPLE_TABLE_COMPONENTS = ["image", "textbox", "textbox", "textbox", "textbox", "textbox"]
+EXAMPLE_TABLE_HEADERS = ["Przypadek", "Wiek", "Średnica [mm]", "Płeć", "Lokalizacja", "Liczba zmian"]
+_EXAMPLE_TITLES = {ex.filename: ex.title for ex in DEFAULT_PATIENT_EXAMPLES}
 _SEX_VALUE_TO_LABEL = {value: label for label, value in SEX_CHOICES}
 
 
@@ -282,7 +286,7 @@ def format_example_table_rows(rows: Sequence[Sequence[Any]]) -> list:
         age_text = "nieznany" if (age_missing or age is None) else f"{float(age):.0f}"
         table.append(
             [
-                img,
+                _EXAMPLE_TITLES.get(Path(str(img)).name, Path(str(img)).stem),
                 age_text,
                 f"{float(diameter):.1f}",
                 _SEX_VALUE_TO_LABEL.get(str(sex), str(sex)),
@@ -694,12 +698,19 @@ def build_demo(
 
         # 3. DÓŁ (pod całością): Przykłady pacjentów + zwięzła stopka kliniczna
         with gr.Accordion("Przykłady pacjentów", open=True):
-            example_table = gr.Dataset(
-                components=EXAMPLE_TABLE_COMPONENTS,
+            gr.Markdown("Kliknij wiersz, aby wczytać obraz i dane wywiadu do formularza powyżej.")
+            example_table = gr.Dataframe(
+                value=format_example_table_rows(example_rows),
                 headers=EXAMPLE_TABLE_HEADERS,
-                samples=format_example_table_rows(example_rows),
-                type="index",
-                label="Kliknij wiersz, aby wczytać obraz i dane wywiadu do formularza powyżej",
+                datatype=["str"] * len(EXAMPLE_TABLE_HEADERS),
+                interactive=False,
+                wrap=True,
+                show_label=False,
+                show_row_numbers=False,
+                show_copy_button=False,
+                show_fullscreen_button=False,
+                show_search="none",
+                column_widths=["38%", "8%", "12%", "10%", "22%", "10%"],
             )
 
         _html_component(CLINICAL_FOOTER_HTML)
@@ -751,9 +762,12 @@ def build_demo(
                 gr.update(interactive=True, value="Analizuj przypadek"),
             )
 
-        example_table.click(
-            fn=lambda idx: apply_example_row(example_rows, idx),
-            inputs=[example_table],
+        def _load_example(evt: gr.SelectData) -> Tuple[Any, ...]:
+            return apply_example_row(example_rows, evt.index)
+
+        example_table.select(
+            fn=_load_example,
+            inputs=None,
             outputs=[
                 image_input,
                 age_slider,
