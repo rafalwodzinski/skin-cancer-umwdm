@@ -224,11 +224,24 @@ CLINICAL_FORM_CSS = """
     border-color: var(--color-accent, #ea580c) !important;
     color: var(--color-accent, #c2410c) !important;
 }
-/* Pole zdjęcia wypełnia całą wysokość karty (bez szarego pasa pod ramką uploadu) */
+/* Równa wysokość pola obrazu i karty kwestionariusza (bez przycisków akcji) */
+.sc-intake-row {
+    align-items: stretch !important;
+}
+.sc-intake-row > .column {
+    display: flex !important;
+    flex-direction: column !important;
+}
 .sc-image-input {
+    flex: 1 1 0% !important;
+    height: 100% !important;
+    min-height: 260px !important;
+    display: flex !important;
+    flex-direction: column !important;
+}
+.sc-image-input .image-container {
     flex: 1 1 auto !important;
-    height: auto !important;
-    min-height: 305px !important;
+    height: 100% !important;
 }
 </style>
 """
@@ -593,14 +606,13 @@ def build_demo(
 
         status_banner = _html_component(format_status_banner(initial_engine))
 
-        # 1. GÓRA: Karta badania pacjenta (zdjęcie w osobnej karcie bez szarego tła Group + formularz po prawej)
-        with gr.Row():
+        # 1. GÓRA: Pole obrazu równej wysokości co karta kwestionariusza; przyciski akcji poniżej
+        with gr.Row(equal_height=True, elem_classes=["sc-intake-row"]):
             with gr.Column(scale=4):
                 image_input = gr.Image(
                     label="Obraz dermatoskopowy zmiany",
                     type="pil",
                     sources=["upload"],
-                    height=332,
                     elem_classes=["sc-image-input"],
                 )
             with gr.Column(scale=6):
@@ -648,13 +660,14 @@ def build_demo(
                             value="posterior torso",
                             label="Lokalizacja anatomiczna",
                         )
-                with gr.Row():
-                    analyze_btn = gr.Button(
-                        "Analizuj przypadek",
-                        variant="primary",
-                        scale=3,
-                    )
-                    clear_btn = gr.Button("Wyczyść", variant="secondary", scale=1)
+
+        with gr.Row():
+            analyze_btn = gr.Button(
+                "Analizuj przypadek",
+                variant="primary",
+                scale=4,
+            )
+            clear_btn = gr.Button("Wyczyść", variant="secondary", scale=1)
 
         with gr.Accordion("Ustawienia modelu i wyjaśnialności (zaawansowane)", open=False):
             with gr.Row():
