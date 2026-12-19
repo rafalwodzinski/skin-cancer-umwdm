@@ -441,13 +441,14 @@ def build_demo(
                     image_input = gr.Image(
                         label="Obraz dermatoskopowy zmiany",
                         type="pil",
+                        sources=["upload", "clipboard"],
                         height=265,
                     )
                 with gr.Column(scale=6):
                     with gr.Row():
                         age_slider = gr.Slider(
-                            minimum=15,
-                            maximum=95,
+                            minimum=1,
+                            maximum=105,
                             value=55,
                             step=1,
                             label="Wiek pacjenta [lata]",
