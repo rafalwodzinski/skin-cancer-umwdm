@@ -56,9 +56,9 @@ AUTO_GRADCAM_OPTION = "Automatyczna (top predykcja)"
 DEFAULT_GRADCAM_VIEW = "Porównanie (Oryginał | Grad-CAM)"
 DEFAULT_SUMMARY_PLACEHOLDER = (
     '<div style="border:1px dashed var(--border-color-primary, #d1d5db);'
-    'border-radius:8px;padding:16px 18px;font-size:0.88rem;opacity:0.78;">'
-    "Wgraj obraz dermatoskopowy po lewej stronie lub wybierz gotowy wiersz z tabeli "
-    "<strong>Przykłady pacjentów</strong> poniżej, a następnie kliknij "
+    'border-radius:8px;padding:14px 18px;font-size:0.88rem;opacity:0.78;">'
+    "Wgraj obraz dermatoskopowy u góry lub wybierz gotowy wiersz z sekcji "
+    "<strong>Przykłady pacjentów</strong> na dole strony, a następnie kliknij "
     "<strong>Analizuj przypadek</strong>."
     "</div>"
 )
@@ -302,28 +302,15 @@ def run_diagnosis(
     )
 
 
-MODEL_CARD_MARKDOWN = """
-## Wyniki ewaluacji i ograniczenia kliniczne
-
-### 1. Walidacja krzyżowa 5-fold CV (ISIC 2024, N = 320 786 OOF, bez przecieku pacjenta)
-| Modalność | Model | ROC-AUC (OvR) | Malignant ROC-AUC | pAUC@80%TPR (max 0.20) | MCC (skalibrowany) |
-|---|---|---:|---:|---:|---:|
-| **Tylko obraz** | DenseNet-121 Softmax | 0.8814 | 0.9104 | 0.1368 | 0.0903 |
-| **Tylko klinika** | HistGradientBoosting | 0.9400 | 0.9423 | 0.1520 | 0.1184 |
-| **Late Fusion (Optuna)** | HistGradientBoosting | **0.9475** | **0.9508** | **0.1587** | **0.1433** |
-
-> **Uwaga dotycząca cech formularza pojedynczej zmiany:** pełny wynik `HistGradientBoosting` (`ROC-AUC = 0.9475`) uzyskano na 66 cechach obejmujących 32 cechy morfometryczne skanera 3D-TBP VECTRA WB360 (`tbp_lv_*`) oraz wewnątrzpacjenckie z-score'y *Ugly Duckling* (`*_pat_z`). W interaktywnym formularzu pojedynczego zdjęcia podawanych jest 5 podstawowych cech klinicznych, natomiast brakujące kolumny `tbp_lv_*` są imputowane medianą populacyjną potoku (`SimpleImputer`), a `*_pat_z` przyjmują wartość neutralną `0.0`.
-
-### 2. Ograniczenie kliniczne: Covariate / Domain Shift (zdjęcia ze smartfonów PAD-UFES-20, N = 2 298)
-- Przeniesienie *zero-shot* z dermatoskopii 3D-TBP (ISIC 2024) na zdjęcia ze smartfonów powoduje wyraźny spadek jakości:
-  - **DenseNet-121:** Malignant ROC-AUC spada z `0.9104` → `0.6546` (`Δ -0.2557`), `pAUC@80%TPR` z `0.1368` → `0.0376`.
-  - **EfficientNet-B4:** Malignant ROC-AUC spada z `0.8229` → `0.5655` (`Δ -0.2575`).
-- **Wniosek dla lekarza:** model należy traktować jako pomocniczy system przesiewowy zoptymalizowany pod obrazy dermatoskopowe zbliżone do ISIC 2024 — nie zastępuje oceny specjalisty ani badania histopatologicznego.
-
-### 3. Ładowanie pełnych wag modeli (lokalnie i na Hugging Face Spaces)
-- **Lokalnie:** uruchom `python src/utils/artifact_sync.py --download` (pobiera `DenseNet-121_fold0.pth` oraz `meta_classifier_best.joblib` do katalogu `models/`; dla `EfficientNet-B4` oczekiwany jest dedykowany stacker w `models/efficientnet_b4/late_fusion/meta_classifier_best.joblib`).
-- **Hugging Face Spaces:** ustaw zmienną środowiskową `HF_MODEL_REPO_ID` (oraz opcjonalnie `HF_MODEL_REVISION` i sekret `HF_TOKEN` dla prywatnego repozytorium wag) wskazującą repozytorium modelu na HF Hub.
-"""
+CLINICAL_FOOTER_HTML = (
+    '<div style="margin-top:6px;padding-top:8px;'
+    'border-top:1px solid var(--border-color-primary, #e5e7eb);'
+    'font-size:0.78rem;opacity:0.68;line-height:1.45;">'
+    "Zakres stosowania: modele wytrenowano na obrazach dermatoskopowych ISIC 2024 (walidacja 5-fold CV bez przecieku pacjenta). "
+    "Zdjęcia wykonywane smartfonem bez dermatoskopu podlegają przesunięciu domenowemu (spadek ROC-AUC na zbiorze PAD-UFES-20) — "
+    "narzędzie ma charakter badawczy i nie zastępuje konsultacji dermatologicznej ani badania histopatologicznego."
+    "</div>"
+)
 
 
 def build_demo(
@@ -350,12 +337,11 @@ def build_demo(
             '<div style="display:flex;justify-content:space-between;align-items:baseline;'
             'flex-wrap:wrap;gap:8px;padding-bottom:2px;">'
             "<div>"
-            '<div style="font-size:1.30rem;font-weight:700;letter-spacing:-0.01em;">'
+            '<div style="font-size:1.28rem;font-weight:700;letter-spacing:-0.01em;">'
             "Ocena zmian skórnych — Late Fusion i Grad-CAM"
             "</div>"
-            '<div style="font-size:0.84rem;opacity:0.74;margin-top:2px;">'
-            "System badawczy wspomagania decyzji dermatoskopowej (ISIC 2024). "
-            "Narzędzie nie stanowi wyrobu medycznego i nie zastępuje oceny klinicznej."
+            '<div style="font-size:0.83rem;opacity:0.72;margin-top:2px;">'
+            "Multimodalne wspomaganie oceny dermatoskopowej (obraz CNN + wywiad kliniczny)"
             "</div>"
             "</div>"
             "</div>"
@@ -363,123 +349,130 @@ def build_demo(
 
         status_banner = gr.Markdown(format_status_banner(initial_engine))
 
-        with gr.Tabs():
-            with gr.Tab("Panel diagnostyczny"):
-                with gr.Row():
-                    with gr.Column(scale=5):
-                        with gr.Group():
-                            image_input = gr.Image(
-                                label="Obraz dermatoskopowy",
-                                type="pil",
-                                height=250,
-                            )
-                            with gr.Row():
-                                age_slider = gr.Slider(
-                                    minimum=15,
-                                    maximum=95,
-                                    value=55,
-                                    step=1,
-                                    label="Wiek pacjenta [lata]",
-                                )
-                                diameter_slider = gr.Slider(
-                                    minimum=0.5,
-                                    maximum=30.0,
-                                    value=5.0,
-                                    step=0.1,
-                                    label="Najdłuższa średnica zmiany [mm]",
-                                )
-                            with gr.Row():
-                                sex_input = gr.Dropdown(
-                                    choices=list(SEX_CHOICES),
-                                    value="female",
-                                    label="Płeć pacjenta",
-                                )
-                                site_input = gr.Dropdown(
-                                    choices=list(SITE_CHOICES),
-                                    value="posterior torso",
-                                    label="Lokalizacja anatomiczna",
-                                )
-                            age_missing_cb = gr.Checkbox(
-                                value=False,
-                                label="Wiek nieznany (brak danych w wywiadzie)",
-                            )
-
-                        with gr.Accordion(
-                            "Parametry zaawansowane (kontekst pacjenta, architektura i Grad-CAM)",
-                            open=False,
-                        ):
-                            lesion_count_slider = gr.Slider(
-                                minimum=1,
-                                maximum=50,
-                                value=1,
-                                step=1,
-                                label="Liczba ocenianych zmian u pacjenta",
-                            )
-                            with gr.Row():
-                                architecture_dropdown = gr.Dropdown(
-                                    choices=list(SUPPORTED_ARCHITECTURES),
-                                    value=resolved_default_arch,
-                                    label="Architektura CNN",
-                                )
-                                gradcam_target_dropdown = gr.Dropdown(
-                                    choices=GRADCAM_TARGET_CHOICES,
-                                    value=AUTO_GRADCAM_OPTION,
-                                    label="Klasa docelowa Grad-CAM",
-                                )
-                            gradcam_view_radio = gr.Radio(
-                                choices=[
-                                    DEFAULT_GRADCAM_VIEW,
-                                    "Sama nakładka Grad-CAM",
-                                ],
-                                value=DEFAULT_GRADCAM_VIEW,
-                                label="Tryb podglądu mapy aktywacji",
-                            )
-                            prior_calibration_cb = gr.Checkbox(
-                                value=True,
-                                label="Korekta priora MCC dla klas mniejszościowych i auto-Grad-CAM",
-                            )
-
-                        with gr.Row():
-                            analyze_btn = gr.Button(
-                                "Analizuj przypadek",
-                                variant="primary",
-                                scale=3,
-                            )
-                            clear_btn = gr.Button("Wyczyść", variant="secondary", scale=1)
-
-                    with gr.Column(scale=7):
-                        summary_output = gr.Markdown(DEFAULT_SUMMARY_PLACEHOLDER)
-                        gradcam_output = gr.Image(
-                            label="Wizualizacja obszarów decyzyjnych (Grad-CAM)",
-                            type="numpy",
-                            height=255,
+        # 1. GÓRA: Karta badania pacjenta (zdjęcie po lewej + formularz wywiadu po prawej)
+        with gr.Group():
+            with gr.Row():
+                with gr.Column(scale=4):
+                    image_input = gr.Image(
+                        label="Obraz dermatoskopowy zmiany",
+                        type="pil",
+                        height=245,
+                    )
+                with gr.Column(scale=6):
+                    with gr.Row():
+                        age_slider = gr.Slider(
+                            minimum=15,
+                            maximum=95,
+                            value=55,
+                            step=1,
+                            label="Wiek pacjenta [lata]",
                         )
-                        with gr.Row():
-                            fusion_label = gr.Label(
-                                num_top_classes=5,
-                                label="Late Fusion (obraz + wywiad kliniczny)",
-                            )
-                            cnn_label = gr.Label(
-                                num_top_classes=5,
-                                label="Sieć CNN (tylko obraz)",
-                            )
+                        diameter_slider = gr.Slider(
+                            minimum=0.5,
+                            maximum=30.0,
+                            value=5.0,
+                            step=0.1,
+                            label="Najdłuższa średnica zmiany [mm]",
+                        )
+                    with gr.Row():
+                        sex_input = gr.Dropdown(
+                            choices=list(SEX_CHOICES),
+                            value="female",
+                            label="Płeć pacjenta",
+                        )
+                        site_input = gr.Dropdown(
+                            choices=list(SITE_CHOICES),
+                            value="posterior torso",
+                            label="Lokalizacja anatomiczna",
+                        )
+                    age_missing_cb = gr.Checkbox(
+                        value=False,
+                        label="Wiek nieznany (brak danych w wywiadzie)",
+                    )
+                    with gr.Row():
+                        analyze_btn = gr.Button(
+                            "Analizuj przypadek",
+                            variant="primary",
+                            scale=3,
+                        )
+                        clear_btn = gr.Button("Wyczyść", variant="secondary", scale=1)
 
-                gr.Examples(
-                    examples=example_rows,
-                    inputs=[
-                        image_input,
-                        age_slider,
-                        age_missing_cb,
-                        diameter_slider,
-                        sex_input,
-                        site_input,
-                        lesion_count_slider,
+        with gr.Accordion(
+            "Parametry zaawansowane (liczba zmian pacjenta, architektura CNN i ustawienia Grad-CAM)",
+            open=False,
+        ):
+            with gr.Row():
+                lesion_count_slider = gr.Slider(
+                    minimum=1,
+                    maximum=50,
+                    value=1,
+                    step=1,
+                    label="Liczba ocenianych zmian u pacjenta",
+                    scale=2,
+                )
+                architecture_dropdown = gr.Dropdown(
+                    choices=list(SUPPORTED_ARCHITECTURES),
+                    value=resolved_default_arch,
+                    label="Architektura CNN",
+                    scale=2,
+                )
+                gradcam_target_dropdown = gr.Dropdown(
+                    choices=GRADCAM_TARGET_CHOICES,
+                    value=AUTO_GRADCAM_OPTION,
+                    label="Klasa docelowa Grad-CAM",
+                    scale=3,
+                )
+            with gr.Row():
+                gradcam_view_radio = gr.Radio(
+                    choices=[
+                        DEFAULT_GRADCAM_VIEW,
+                        "Sama nakładka Grad-CAM",
                     ],
-                    label="Przykłady pacjentów — kliknij wiersz, aby wczytać dane do formularza",
+                    value=DEFAULT_GRADCAM_VIEW,
+                    label="Tryb podglądu mapy aktywacji",
+                )
+                prior_calibration_cb = gr.Checkbox(
+                    value=True,
+                    label="Korekta priora MCC dla klas mniejszościowych i auto-Grad-CAM",
                 )
 
-            with gr.Tab("Metryki i ograniczenia modelu"):
-                gr.Markdown(MODEL_CARD_MARKDOWN)
+        # 2. ŚRODEK: Raport z analizy na pełną szerokość (baner KPI + Grad-CAM obok szerokich wykresów)
+        summary_output = gr.Markdown(DEFAULT_SUMMARY_PLACEHOLDER)
+
+        with gr.Row():
+            with gr.Column(scale=5):
+                gradcam_output = gr.Image(
+                    label="Wizualizacja obszarów decyzyjnych (Grad-CAM)",
+                    type="numpy",
+                    height=310,
+                )
+            with gr.Column(scale=5):
+                fusion_label = gr.Label(
+                    num_top_classes=5,
+                    label="Late Fusion (obraz + wywiad kliniczny)",
+                )
+                cnn_label = gr.Label(
+                    num_top_classes=5,
+                    label="Sieć CNN (tylko obraz)",
+                )
+
+        # 3. DÓŁ (pod całością): Przykłady pacjentów + zwięzła stopka kliniczna
+        with gr.Accordion("Przykłady pacjentów", open=True):
+            gr.Examples(
+                examples=example_rows,
+                inputs=[
+                    image_input,
+                    age_slider,
+                    age_missing_cb,
+                    diameter_slider,
+                    sex_input,
+                    site_input,
+                    lesion_count_slider,
+                ],
+                label="Kliknij wiersz, aby wczytać obraz i dane wywiadu do formularza powyżej",
+            )
+
+        gr.Markdown(CLINICAL_FOOTER_HTML)
 
         def _predict_callback(
             img: Optional[Image.Image],
