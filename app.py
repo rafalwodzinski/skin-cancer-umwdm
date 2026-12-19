@@ -160,9 +160,27 @@ CLINICAL_FORM_CSS = """
 .sc-clinical-slider .max_value {
     font-size: 0.72rem !important;
 }
-.sc-clinical-slider:has(input[disabled]) .tab-like-container,
+/* Stan wy\u0142\u0105czony (wiek nieznany): wyra\u017anie wyszarzone pole, warto\u015b\u0107 i suwak */
+.sc-clinical-slider:has(input[disabled]) {
+    filter: grayscale(1) !important;
+}
+.sc-clinical-slider:has(input[disabled]) .head > label {
+    opacity: 0.45 !important;
+}
+.sc-clinical-slider:has(input[disabled]) .tab-like-container {
+    background: #e5e7eb !important;
+    border-color: #cbd5e1 !important;
+    cursor: not-allowed !important;
+}
+.sc-clinical-slider:has(input[disabled]) input[type=\"number\"] {
+    background: transparent !important;
+    color: #9ca3af !important;
+    -webkit-text-fill-color: #9ca3af !important;
+    cursor: not-allowed !important;
+}
 .sc-clinical-slider:has(input[disabled]) .slider_input_container {
-    opacity: 0.42 !important;
+    opacity: 0.3 !important;
+    pointer-events: none !important;
 }
 /* Zintegrowany przełącznik 'Wiek nieznany' bezpośrednio w nagłówku pola wieku */
 .sc-age-box {
