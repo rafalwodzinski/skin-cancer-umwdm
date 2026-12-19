@@ -356,7 +356,7 @@ def build_demo(
                     image_input = gr.Image(
                         label="Obraz dermatoskopowy zmiany",
                         type="pil",
-                        height=245,
+                        height=265,
                     )
                 with gr.Column(scale=6):
                     with gr.Row():
@@ -366,14 +366,20 @@ def build_demo(
                             value=55,
                             step=1,
                             label="Wiek pacjenta [lata]",
+                            scale=3,
                         )
-                        diameter_slider = gr.Slider(
-                            minimum=0.5,
-                            maximum=30.0,
-                            value=5.0,
-                            step=0.1,
-                            label="Najdłuższa średnica zmiany [mm]",
+                        age_missing_cb = gr.Checkbox(
+                            value=False,
+                            label="Wiek nieznany",
+                            scale=1,
                         )
+                    diameter_slider = gr.Slider(
+                        minimum=0.5,
+                        maximum=30.0,
+                        value=5.0,
+                        step=0.1,
+                        label="Najdłuższa średnica zmiany [mm]",
+                    )
                     with gr.Row():
                         sex_input = gr.Dropdown(
                             choices=list(SEX_CHOICES),
@@ -385,10 +391,6 @@ def build_demo(
                             value="posterior torso",
                             label="Lokalizacja anatomiczna",
                         )
-                    age_missing_cb = gr.Checkbox(
-                        value=False,
-                        label="Wiek nieznany (brak danych w wywiadzie)",
-                    )
                     with gr.Row():
                         analyze_btn = gr.Button(
                             "Analizuj przypadek",
@@ -506,7 +508,7 @@ def build_demo(
             default_status = format_status_banner(active_registry.get(resolved_default_arch))
             return (
                 None,
-                55,
+                gr.update(value=55, interactive=True),
                 False,
                 5.0,
                 "female",
@@ -522,6 +524,12 @@ def build_demo(
                 None,
                 default_status,
             )
+
+        age_missing_cb.change(
+            fn=lambda is_missing: gr.update(interactive=not bool(is_missing)),
+            inputs=[age_missing_cb],
+            outputs=[age_slider],
+        )
 
         analyze_btn.click(
             fn=_predict_callback,
