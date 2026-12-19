@@ -427,7 +427,7 @@ def test_gradio_blocks_build_and_diagnosis_callback(tmp_path: Path):
     assert empty_fusion == {}
     assert empty_cnn == {}
     assert empty_cam is None
-    assert "densenet121" in status
+    assert "DenseNet-121" in status
 
     # Uszkodzony obraz NaN -> czytelny komunikat błędu bez wywracania callbacku Gradio
     err_summary, err_fusion, err_cnn, err_cam, _ = app.run_diagnosis(

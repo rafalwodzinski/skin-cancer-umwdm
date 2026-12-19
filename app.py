@@ -265,44 +265,26 @@ def _normalize_sex_input(sex_value: str) -> str:
     return SEX_LABEL_TO_VALUE.get(raw, raw.lower() if raw.lower() in SEX_OPTIONS else "unknown")
 
 
-def format_status_banner(engine: DiagnosticInferenceEngine) -> str:
-    """Formatuje zwięzły, nieprzeładowany pasek stanu aktywnego potoku i urządzenia."""
-    if not engine.is_demo_mode:
-        badge_text = "Wagi ISIC 2024 aktywne"
-        badge_style = "background:rgba(21,128,61,0.12);color:#15803d;border:1px solid rgba(21,128,61,0.28);"
-    elif engine.cnn_is_demo != engine.meta_is_demo:
-        badge_text = "Tryb częściowy"
-        badge_style = "background:rgba(180,83,9,0.12);color:#b45309;border:1px solid rgba(180,83,9,0.28);"
-    else:
-        badge_text = "Tryb demonstracyjny"
-        badge_style = "background:rgba(180,83,9,0.10);color:#b45309;border:1px solid rgba(180,83,9,0.25);"
+ARCH_DISPLAY_NAME: Dict[str, str] = {
+    "densenet121": "DenseNet-121",
+    "efficientnet_b4": "EfficientNet-B4",
+}
 
-    cnn_label = (
-        engine.cnn_weights_path.name
-        if engine.cnn_weights_path is not None and not engine.cnn_is_demo
-        else f"{engine.architecture} (demo)"
-    )
-    fusion_label = (
-        engine.meta_model_path.name
-        if engine.meta_model_path is not None and not engine.meta_is_demo
-        else "fuzja heurystyczna"
-    )
-    pill_common = (
-        "display:inline-block;padding:2px 9px;border-radius:999px;font-size:0.77rem;font-weight:500;"
-    )
-    neutral_pill = (
-        pill_common
-        + "background:var(--background-fill-secondary, #f3f4f6);"
-        "border:1px solid var(--border-color-primary, #e5e7eb);"
-    )
+
+def format_status_banner(engine: DiagnosticInferenceEngine) -> str:
+    """Zwraca dyskretną, jednolinijkową adnotację tekstową wyłącznie w trybie demo / częściowym."""
+    if not engine.is_demo_mode:
+        return ""
+
+    arch_label = html.escape(ARCH_DISPLAY_NAME.get(engine.architecture, engine.architecture))
+    if engine.cnn_is_demo != engine.meta_is_demo:
+        msg = f"Tryb częściowy — wczytano tylko część wag dla modelu {arch_label}."
+    else:
+        msg = f"Tryb demonstracyjny — brak lokalnych wag ISIC 2024 (aktywny model: {arch_label})."
+
     return (
-        '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:2px 0 4px 0;">'
-        f'<span style="{pill_common}{badge_style}">{html.escape(badge_text)}</span>'
-        f'<span style="{neutral_pill}">Architektura: {html.escape(engine.architecture)}</span>'
-        f'<span style="{neutral_pill}">CNN: {html.escape(cnn_label)}</span>'
-        f'<span style="{neutral_pill}">Stacker: {html.escape(fusion_label)}</span>'
-        f'<span style="{neutral_pill}">Urządzenie: {html.escape(str(engine.device))}</span>'
-        "</div>"
+        '<div style="font-size:0.81rem;color:#92400e;margin:0 0 2px 0;">'
+        f"{msg}</div>"
     )
 
 
