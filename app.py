@@ -9,7 +9,7 @@ Funkcjonalność:
 - multimodalna klasyfikacja Late Fusion (`DenseNet-121` / `EfficientNet-B4` +
   dedykowany meta-klasyfikator `.joblib`) wraz z porównaniem do samej sieci CNN,
 - wizualizacja wyjaśnialności XAI (mapa cieplna Grad-CAM dla wybranej klasy),
-- tabela przykładowych przypadków klinicznych (`gr.Dataset`) wczytująca dane do formularza.
+- sekcja `gr.Examples()` z przykładowymi przypadkami klinicznymi (miniatury zmian + jedna kolumna wieku).
 
 Uruchomienie lokalne:
     python app.py
@@ -49,11 +49,7 @@ from src.models.inference import (
     DiagnosticInferenceEngine,
     format_clinical_summary_markdown,
 )
-from src.utils.demo_examples import (
-    DEFAULT_EXAMPLES_DIR,
-    DEFAULT_PATIENT_EXAMPLES,
-    load_gradio_examples,
-)
+from src.utils.demo_examples import DEFAULT_EXAMPLES_DIR, load_gradio_examples
 
 logger = logging.getLogger(__name__)
 
@@ -271,46 +267,43 @@ SITE_CHOICES: Tuple[Tuple[str, str], ...] = tuple(
     (label, key) for key, label in SITE_LABELS.items()
 )
 
-EXAMPLE_TABLE_HEADERS = ["Przypadek", "Wiek", "Średnica [mm]", "Płeć", "Lokalizacja", "Liczba zmian"]
-_EXAMPLE_TITLES = {ex.filename: ex.title for ex in DEFAULT_PATIENT_EXAMPLES}
-_SEX_VALUE_TO_LABEL = {value: label for label, value in SEX_CHOICES}
-
-
 def format_example_table_rows(rows: Sequence[Sequence[Any]]) -> list:
     """
-    Przekształca wiersze przykładów do czytelnej tabeli z jedną kolumną `Wiek`
-    (liczba lat albo `nieznany`) zamiast osobnych kolumn z liczbą i znacznikiem braku.
+    Przekształca wiersze przykładów do formatu `gr.Examples` z miniaturą obrazu
+    oraz jedną kolumną `Wiek` (liczba lat albo `nieznany`).
     """
     table: list = []
     for img, age, age_missing, diameter, sex, site, lesion_count in rows:
         age_text = "nieznany" if (age_missing or age is None) else f"{float(age):.0f}"
         table.append(
             [
-                _EXAMPLE_TITLES.get(Path(str(img)).name, Path(str(img)).stem),
+                img,
                 age_text,
-                f"{float(diameter):.1f}",
-                _SEX_VALUE_TO_LABEL.get(str(sex), str(sex)),
-                SITE_LABELS.get(str(site), str(site)),
-                str(int(lesion_count)),
+                float(diameter),
+                str(sex),
+                str(site),
+                int(lesion_count),
             ]
         )
     return table
 
 
-def apply_example_row(rows: Sequence[Sequence[Any]], index: Any) -> Tuple[Any, ...]:
-    """Zwraca aktualizacje formularza dla klikniętego wiersza tabeli przykładów."""
-    row_index = index[0] if isinstance(index, (list, tuple)) else index
-    img, age, age_missing, diameter, sex, site, lesion_count = rows[int(row_index)]
-    missing = bool(age_missing) or age is None
-    return (
-        img,
-        gr.update(value=55 if missing else float(age), interactive=not missing),
-        missing,
-        float(diameter),
-        sex,
-        site,
-        int(lesion_count),
-    )
+def parse_example_age_value(age_text: Optional[str]) -> Tuple[Any, Any, Any]:
+    """
+     Synchronizuje ukryte pole `Wiek` z `gr.Examples` z suwakiem `age_slider`
+    i przełącznikiem `age_missing_cb`, po czym czyści bufor tekstowy (aby ponowne
+    kliknięcie tego samego wiersza również wywołało aktualizację).
+    """
+    cleaned = str(age_text or "").strip().lower()
+    if not cleaned:
+        return gr.update(), gr.update(), gr.update()
+    if cleaned in {"nieznany", "brak", "unknown", "none"}:
+        return gr.update(interactive=False), True, ""
+    try:
+        numeric_age = float(cleaned.split()[0])
+    except ValueError:
+        return gr.update(interactive=False), True, ""
+    return gr.update(value=numeric_age, interactive=True), False, ""
 
 
 class EngineRegistry:
@@ -600,18 +593,18 @@ def build_demo(
 
         status_banner = _html_component(format_status_banner(initial_engine))
 
-        # 1. GÓRA: Karta badania pacjenta (zdjęcie po lewej + formularz wywiadu po prawej)
-        with gr.Group():
-            with gr.Row():
-                with gr.Column(scale=4):
-                    image_input = gr.Image(
-                        label="Obraz dermatoskopowy zmiany",
-                        type="pil",
-                        sources=["upload"],
-                        height=305,
-                        elem_classes=["sc-image-input"],
-                    )
-                with gr.Column(scale=6):
+        # 1. GÓRA: Karta badania pacjenta (zdjęcie w osobnej karcie bez szarego tła Group + formularz po prawej)
+        with gr.Row():
+            with gr.Column(scale=4):
+                image_input = gr.Image(
+                    label="Obraz dermatoskopowy zmiany",
+                    type="pil",
+                    sources=["upload"],
+                    height=332,
+                    elem_classes=["sc-image-input"],
+                )
+            with gr.Column(scale=6):
+                with gr.Group():
                     with gr.Column(elem_classes=["sc-age-box"]):
                         age_slider = gr.Slider(
                             minimum=0,
@@ -655,13 +648,13 @@ def build_demo(
                             value="posterior torso",
                             label="Lokalizacja anatomiczna",
                         )
-                    with gr.Row():
-                        analyze_btn = gr.Button(
-                            "Analizuj przypadek",
-                            variant="primary",
-                            scale=3,
-                        )
-                        clear_btn = gr.Button("Wyczyść", variant="secondary", scale=1)
+                with gr.Row():
+                    analyze_btn = gr.Button(
+                        "Analizuj przypadek",
+                        variant="primary",
+                        scale=3,
+                    )
+                    clear_btn = gr.Button("Wyczyść", variant="secondary", scale=1)
 
         with gr.Accordion("Ustawienia modelu i wyjaśnialności (zaawansowane)", open=False):
             with gr.Row():
@@ -696,21 +689,20 @@ def build_demo(
                     label="Sieć CNN (tylko obraz)",
                 )
 
-        # 3. DÓŁ (pod całością): Przykłady pacjentów + zwięzła stopka kliniczna
+        # 3. DÓŁ (pod całością): Przykłady pacjentów z miniaturami zmian i jedną kolumną 'Wiek'
+        age_example_proxy = gr.Textbox(visible=False, label="Wiek")
         with gr.Accordion("Przykłady pacjentów", open=True):
-            gr.Markdown("Kliknij wiersz, aby wczytać obraz i dane wywiadu do formularza powyżej.")
-            example_table = gr.Dataframe(
-                value=format_example_table_rows(example_rows),
-                headers=EXAMPLE_TABLE_HEADERS,
-                datatype=["str"] * len(EXAMPLE_TABLE_HEADERS),
-                interactive=False,
-                wrap=True,
-                show_label=False,
-                show_row_numbers=False,
-                show_copy_button=False,
-                show_fullscreen_button=False,
-                show_search="none",
-                column_widths=["38%", "8%", "12%", "10%", "22%", "10%"],
+            gr.Examples(
+                examples=format_example_table_rows(example_rows),
+                inputs=[
+                    image_input,
+                    age_example_proxy,
+                    diameter_slider,
+                    sex_input,
+                    site_input,
+                    lesion_count_slider,
+                ],
+                label="Kliknij wiersz, aby wczytać obraz i dane wywiadu do formularza powyżej",
             )
 
         _html_component(CLINICAL_FOOTER_HTML)
@@ -762,21 +754,10 @@ def build_demo(
                 gr.update(interactive=True, value="Analizuj przypadek"),
             )
 
-        def _load_example(evt: gr.SelectData) -> Tuple[Any, ...]:
-            return apply_example_row(example_rows, evt.index)
-
-        example_table.select(
-            fn=_load_example,
-            inputs=None,
-            outputs=[
-                image_input,
-                age_slider,
-                age_missing_cb,
-                diameter_slider,
-                sex_input,
-                site_input,
-                lesion_count_slider,
-            ],
+        age_example_proxy.change(
+            fn=parse_example_age_value,
+            inputs=[age_example_proxy],
+            outputs=[age_slider, age_missing_cb, age_example_proxy],
             show_progress="hidden",
         )
 
@@ -917,11 +898,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         allow_demo_fallback=True,
     )
     demo = build_demo(registry=registry, default_architecture=args.architecture)
-    demo.launch(
-        server_name=args.host,
-        server_port=args.port,
-        share=args.share,
-    )
+    launch_kwargs: Dict[str, Any] = {
+        "server_name": args.host,
+        "server_port": args.port,
+        "share": args.share,
+    }
+    if "show_api" in inspect.signature(demo.launch).parameters:
+        launch_kwargs["show_api"] = False
+    demo.launch(**launch_kwargs)
 
 
 if __name__ == "__main__":

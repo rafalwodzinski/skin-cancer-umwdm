@@ -514,22 +514,33 @@ def test_gradio_blocks_build_and_diagnosis_callback(tmp_path: Path):
     assert empty_steps[0][5]["visible"] is False
 
 
-def test_example_table_has_single_age_column_with_number_or_unknown():
+def test_example_table_has_single_age_column_with_images_and_number_or_unknown(tmp_path: Path):
     rows = [
         ["a.png", 68.0, False, 11.5, "male", "posterior torso", 6],
         ["b.png", None, True, 3.4, "female", "head/neck", 2],
     ]
     table = app.format_example_table_rows(rows)
-    assert len(app.EXAMPLE_TABLE_HEADERS) == len(table[0]) == 6
+    assert len(table[0]) == 6
+    assert table[0][0] == "a.png"
     assert table[0][1] == "68"
     assert table[1][1] == "nieznany"
-    assert table[0][3] == "Mężczyzna"
 
-    known = app.apply_example_row(rows, 0)
-    assert known[1]["value"] == 68.0 and known[1]["interactive"] is True
-    assert known[2] is False
+    known_slider, known_missing, known_reset = app.parse_example_age_value("68")
+    assert known_slider["value"] == 68.0 and known_slider["interactive"] is True
+    assert known_missing is False
+    assert known_reset == ""
 
-    unknown = app.apply_example_row(rows, [1, 0])
-    assert unknown[1]["interactive"] is False
-    assert unknown[2] is True
-    assert unknown[5] == "head/neck"
+    unk_slider, unk_missing, unk_reset = app.parse_example_age_value("nieznany")
+    assert unk_slider["interactive"] is False
+    assert unk_missing is True
+    assert unk_reset == ""
+
+    # Upewniamy się, że frontend Gradio rejestruje zarówno 'image', jak i 'textbox' dla gr.Examples
+    examples_dir = tmp_path / "examples"
+    generate_example_assets(examples_dir=examples_dir, size=64, overwrite=True)
+    demo = app.build_demo(
+        registry=app.EngineRegistry(models_dir=tmp_path / "m", img_size=64, device="cpu"),
+        examples_dir=examples_dir,
+    )
+    registered_types = {comp["type"] for comp in demo.config["components"]}
+    assert {"dataset", "image", "textbox", "dropdown", "slider"}.issubset(registered_types)
