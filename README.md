@@ -1,23 +1,34 @@
-# Skin cancer diagnosis using dermatological image analysis
+# Wieloklasowa diagnostyka nowotworów i zmian skórnych (ISIC 2024)
 
 ![Python](https://img.shields.io/badge/Python-3.11%2B-blue)
 ![PyTorch](https://img.shields.io/badge/PyTorch-Deep%20Learning-red)
-![Tests](https://img.shields.io/badge/Tests-Pytest%20Passing-brightgreen)
-![Status](https://img.shields.io/badge/Status-B.Eng._Thesis-success)
+![Gradio](https://img.shields.io/badge/Gradio-5.x%20GUI-orange)
+![Tests](https://img.shields.io/badge/Tests-123%20Passed-brightgreen)
 
-This repository contains the refactored, modular codebase and methodology for the Engineering Thesis: *"Skin cancer diagnosis using dermatological image analysis"* (Cracow University of Technology).
+Modularne repozytorium projektu z przedmiotu **Uczenie Maszynowe w Diagnostyce Medycznej** (Politechnika Krakowska, Wydział Informatyki i Matematyki): *"Wieloklasowa diagnostyka nowotworów i zmian skórnych z wykorzystaniem fuzji multimodalnej (sieci CNN + metadane kliniczne 3D-TBP) oraz metod wyjaśnialnej sztucznej inteligencji (XAI) na zbiorze ISIC 2024"*.
 
-The project compares deep transfer learning architectures (**DenseNet-121** baseline and **EfficientNet-B4** challenger) with classical Machine Learning classifiers (**SVM**, **Random Forest**) on dermatological datasets, utilizing rigorous statistical validation (**Stratified Group K-Fold**, **Friedman & Nemenyi post-hoc tests**).
+System łączy głębokie sieci konwolucyjne (**DenseNet-121** jako model bazowy oraz **EfficientNet-B4** jako model porównawczy, a także eksperyment segmentacji **U-Net**) z przedbiopsyjnymi metadanymi klinicznymi, 32 cechami morfometrii 3D-TBP (`tbp_lv_*`) i kontekstem wewnątrzpacjenckim *Ugly Duckling* (`*_pat_z`) w potoku **Late Fusion** (`HistGradientBoosting` + strojenie bayesowskie **Optuna TPE**). Całość uzupełniają wyjaśnienia **SHAP** i bezwyciekowy **Grad-CAM**, ewaluacja przesunięcia domenowego na zdjęciach ze smartfonów (**PAD-UFES-20**) oraz dwutrybowy interfejs diagnostyczny **Gradio**.
+
+### Najważniejsze wyniki projektu
+
+| Eksperyment / Zbiór | Model / Wariant | ROC-AUC (OvR) | Mal. ROC-AUC | pAUC@80%TPR (max 0,20) | MCC |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **5-fold CV (OOF, N = 320 786)** | DenseNet-121 (tylko obraz) | 0,8814 | 0,9104 | 0,1368 | 0,0903 |
+| **5-fold CV (OOF, N = 320 786)** | EfficientNet-B4 (tylko obraz) | 0,8041 | 0,8229 | 0,0908 | 0,0479 |
+| **5-fold CV (OOF, N = 320 786)** | Late Fusion GUI (obraz + 5 cech wywiadu) | 0,9260 | 0,9426 | 0,1547 | 0,1080 |
+| **5-fold CV (OOF, N = 320 786)** | Late Fusion 3D-TBP + Optuna (61 cech) | 0,9475 | 0,9508 | 0,1587 | 0,1433 |
+| **Zbiór testowy Hold-Out (N = 80 199)** | **Late Fusion 3D-TBP (5-fold ensemble)** | **0,9627** | **0,9727** | **0,1783** | **0,1587** |
+| **Zero-Shot Smartfon (PAD-UFES-20, N = 2 298)** | DenseNet-121 (5-fold ensemble, Domain Shift) | 0,6796 *(5 kl.)* | 0,6546 | 0,0376 | — |
 
 ---
 
-## 📁 Repository Structure
+## 📁 Struktura repozytorium
 
 ```text
 skin-cancer-umwdm/
 ├── 01_clinical_eda.ipynb     # EDA kliniczna i testy statystyczne dla ISIC 2024
-├── app.py                    # Interaktywny panel diagnostyczny Gradio (lokalnie / HF Spaces)
-├── train.py                  # Główny skrypt CLI do treningu pojedynczego foldu
+├── app.py                    # Dwutrybowy panel diagnostyczny Gradio (uproszczony + 3D-TBP)
+├── train.py                  # Główny skrypt CLI do treningu pojedynczego foldu CNN
 ├── environment.yml           # Definicja środowiska Conda / Mamba
 ├── requirements.txt          # Zależności dla instalatora pip / venv
 ├── requirements-hf.txt       # Odchudzone zależności pod wdrożenie na Hugging Face Spaces
@@ -29,11 +40,11 @@ skin-cancer-umwdm/
 ├── docs/                     # Instrukcja wdrożenia demo na Hugging Face Spaces (`hf_spaces_deployment.md`)
 │
 ├── data/                     # Katalog danych lokalnych (ignorowany w git)
-│   ├── raw/                  # Surowe wycinki obrazów i metadane ISIC 2024 (.gitkeep)
-│   └── processed/            # Przetworzone zbiory danych i cechy (.gitkeep)
+│   ├── raw/                  # Surowe obrazy i metadane ISIC 2024, ISIC 2018 Task 1, PAD-UFES-20
+│   └── processed/            # Podziały StratifiedGroupKFold (`splits_metadata.csv`), `class_weights.json`, OOF
 │
-├── models/                   # Lokalne wagi modeli i artefakty (.pth, .parquet) (.gitkeep)
-├── reports/                  # Raporty tekstowe, Markdown i historia Optuny (np. fusion_comparison.md, optuna_history.csv)
+├── models/                   # Lokalne wagi modeli i artefakty (.pth, .joblib, .parquet) (ignorowane w git)
+├── reports/                  # Raporty eksperymentów (.md, .csv, .json): EDA, CV, Optuna, XAI, test, PAD-UFES-20
 │
 ├── src/                      # Kod źródłowy (pakiet modularny)
 │   ├── __init__.py
@@ -41,53 +52,63 @@ skin-cancer-umwdm/
 │   │   ├── __init__.py
 │   │   ├── augmentations.py  # Potoki augmentacji Albumentations (klasyfikacja + U-Net)
 │   │   ├── dataset.py        # Klasa ISICDataset (obrazy, maski, metadane), padding do 16
-│   │   ├── download_data.py  # Pobieranie surowych danych / metadanych ISIC 2024 z Kaggle API
-│   │   ├── prepare_splits.py # StratifiedGroupKFold (zero-leakage), imputacja MNAR, wagi klas
+│   │   ├── download_data.py  # Pobieranie ISIC 2024, ISIC 2018 Task 1 i PAD-UFES-20 z Kaggle API
+│   │   ├── prepare_splits.py # StratifiedGroupKFold (zero-leakage po patient_id), imputacja MNAR, wagi klas
 │   │   └── visualize_augmentations.py # Podgląd transformacji Albumentations
 │   ├── models/
 │   │   ├── __init__.py
 │   │   ├── densenet.py       # Fabryka modeli timm (DenseNet-121, EfficientNet-B4) i ekstraktor embeddingów
 │   │   ├── efficientnet_b4.py # CV EfficientNet-B4, OOF, Late Fusion i porównanie architektur
+│   │   ├── evaluate_test_set.py # Jednorazowa ewaluacja końcowa zamrożonego systemu na zbiorze testowym (N=80 199)
 │   │   ├── extract_features.py # Eksport OOF .parquet (embeddingi CNN + prawdopodobieństwa + image_id)
 │   │   ├── feature_fusion.py # Eksperyment: Feature Fusion (Raw 1024 vs PCA-16) vs Late Fusion (SVC, RF)
-│   │   ├── gradcam_analysis.py # Mapy cieplne Grad-CAM oraz analiza błędów FN_MEL
-│   │   ├── inference.py      # Potok wnioskowania pojedynczej próbki (CNN + Late Fusion + Grad-CAM)
-│   │   ├── late_fusion.py    # Late Fusion (Stacking OOF + metadane) + optymalizacja Optuna i eksport .joblib
+│   │   ├── gradcam_analysis.py # Mapy cieplne Grad-CAM (strict OOF per-fold) oraz analiza błędów FN_MEL
+│   │   ├── inference.py      # Dwutrybowy silnik wnioskowania pojedynczej próbki (CNN + Late Fusion + Grad-CAM)
+│   │   ├── late_fusion.py    # Late Fusion (Stacking OOF + 3D-TBP + Ugly Duckling) + Optuna i eksport .joblib
+│   │   ├── pad_ufes_eval.py  # Ewaluacja zero-shot na zdjęciach ze smartfonów (PAD-UFES-20, Domain Shift)
 │   │   ├── shap_analysis.py  # Wyjaśnialność SHAP (globalne MEL/BCC + lokalne waterfall)
-│   │   ├── trainer.py        # Klasa Trainer (AMP, akumulacja gradientów, CrossEntropyLoss, CSVLogger)
-│   │   └── unet_segmentation.py # Trening U-Net, maski dla ISIC i CV przed/po maskowaniu
+│   │   ├── train_gui_meta.py # Trening lekkiego 14-cechowego meta-klasyfikatora dla trybu uproszczonego GUI
+│   │   ├── trainer.py        # Klasa Trainer (AMP, BalancedEpochSampler, CrossEntropyLoss, CSVLogger)
+│   │   └── unet_segmentation.py # Trening U-Net (ResNet-34), maski dla ISIC 2024 i CV przed/po maskowaniu
 │   └── utils/
 │       ├── __init__.py
 │       ├── artifact_sync.py  # Synchronizacja (download/upload) artefaktów modeli z Kaggle
 │       ├── demo_examples.py  # Generator i loader przykładowych przypadków do Gradio `gr.Examples()`
 │       ├── device_check.py   # Weryfikacja akceleratora sprzętowego (CUDA / MPS / CPU)
 │       ├── logger.py         # Eksport modułu CSVLogger
-│       └── metrics.py        # Metryki medyczne (MCC, F1, ROC-AUC, PR-AUC, czułość MEL)
+│       └── metrics.py        # Metryki medyczne (MCC, F1, ROC-AUC, PR-AUC, pAUC@80%TPR, kalibracja priora)
 │
-├── tests/                    # Pakiet testów jednostkowych (pytest)
+├── tests/                    # Pakiet 123 testów jednostkowych i integracyjnych (pytest)
 │   ├── __init__.py
 │   ├── conftest.py           # Fixtury (syntetyczne obrazy, ramki metadanych)
-│   ├── test_app_gui.py       # Testy panelu Gradio (`app.py`), silnika `inference.py` i przykładów
+│   ├── test_app_gui.py       # Testy panelu Gradio (`app.py`), dwutrybowego `inference.py` i parsera 3D-TBP
 │   ├── test_augmentations.py # Testy potoków Albumentations
 │   ├── test_data_infrastructure.py # Testy infrastruktury danych, Kaggle API i akceleratorów
 │   ├── test_dataset.py       # Testy kształtu tensorów, paddingu do 16 i masek
 │   ├── test_densenet.py      # Testy timm DenseNet-121 i ekstraktora 1024 cech
 │   ├── test_efficientnet_b4.py # Testy akumulacji gradientów, OOF i porównania architektur
 │   ├── test_feature_fusion.py # Testy potoków Feature Fusion (Raw 1024 vs PCA-16) i Late Fusion
+│   ├── test_gradcam_analysis.py # Testy strict OOF Grad-CAM i analizy błędów FN_MEL
 │   ├── test_late_fusion.py   # Testy Late Fusion (Tylko obraz/klinika/Fuzja), Optuny i serializacji .joblib
-│   ├── test_metrics.py       # Weryfikacja metryk medycznych i CSVLoggera
+│   ├── test_metrics.py       # Weryfikacja metryk medycznych, pAUC@80%TPR i CSVLoggera
+│   ├── test_pad_ufes_eval.py # Testy mapowania taksonomii i ewaluacji zero-shot PAD-UFES-20
 │   ├── test_prepare_splits.py # Testy zero-leakage StratifiedGroupKFold i wag klas
 │   ├── test_shap_analysis.py # Testy wieloklasowego SHAP, mapowania MEL/BCC i raportu XAI
 │   ├── test_trainer.py       # Testy CrossEntropyLoss z JSON, Trainera, CLI i eksportu OOF .parquet
 │   └── test_unet_segmentation.py # Maski U-Net, dylatacja, wizualizacja i porównanie CV
 │
-├── figures/                  # Wykresy i wizualizacje wygenerowane podczas badań
+├── figures/                  # Wykresy i wizualizacje badawcze (300 DPI)
 │   ├── eda/                  # Wykresy z EDA klinicznej ISIC 2024 (.png)
-│   ├── macierz_pomylek_DenseNet-121_test.pdf
-│   ├── krzywe_uczenia_glowne.pdf
-│   └── ...
+│   ├── xai/                  # Globalne/lokalne wykresy SHAP oraz siatki Grad-CAM (.png)
+│   ├── learning_curves_densenet.png
+│   ├── models_and_optuna_comparison.png
+│   ├── roc_pauc_and_confusion_matrix.png
+│   ├── test_set_evaluation.png
+│   ├── pad_ufes_20_domain_shift.png
+│   ├── unet_segmentation_examples.png
+│   └── augmentation_preview.png
 │
-└── old_notebooks/            # Pierwotne notatniki badawcze (archiwum)
+└── old_notebooks/            # Pierwotne notatniki badawcze z poprzedniej fazy projektu (archiwum)
     ├── 01_data_preparation.ipynb
     ├── 02_densente_training.ipynb
     ├── 03_hybrid_models_training.ipynb
@@ -234,11 +255,11 @@ upload_artifacts(folder_to_upload="models/", version_notes="Nowe wagi DenseNet")
 
 ## 🧪 Uruchamianie testów jednostkowych
 
-Pakiet testów weryfikuje poprawność zrefaktoryzowanych modułów deterministycznie (bez konieczności pobierania pełnego zbioru ImageNet czy ISIC):
-* Poprawność kształtu tensorów zwracanych przez `DataLoader` i `ISICDataset` (`torch.Size([B, 3, 300, 300])`).
-* Propagację w przód (`forward pass`) na sztucznym wejściu (`dummy tensor`) dla `DenseNet-121` i ekstraktora cech.
-* Matematyczną poprawność specyficzności (One-vs-Rest) oraz zestawu metryk diagnostycznych.
-* Działanie procedury dwuetapowego uczenia (`Trainer`) oraz uruchomienia CLI (`train.py --dry-run`).
+Pakiet **123 testów jednostkowych i integracyjnych** weryfikuje poprawność wszystkich modułów deterministycznie (bez konieczności pobierania pełnego zbioru ImageNet czy ISIC):
+* Brak przecieku pacjentów w `StratifiedGroupKFold`, poprawność podziału `train_val`/`test`, imputację MNAR i obliczanie wag klas.
+* Kształty tensorów `ISICDataset` (dopełnienie bez zniekształcania do wielokrotności 16), potoki augmentacji Albumentations oraz maskowanie U-Net.
+* Propagację w przód (`forward pass`) dla `DenseNet-121` i `EfficientNet-B4`, ekstraktor cech OOF `.parquet`, dwuetapowy `Trainer` i `train.py --dry-run`.
+* Metryki medyczne (`MCC`, `F1-macro`, `ROC-AUC`, `PR-AUC`, oficjalną `pAUC@80%TPR`), bezwyciekową kalibrację priora, Feature Fusion vs Late Fusion, Optunę, `TreeSHAP`, strict OOF Grad-CAM, mapowanie taksonomii PAD-UFES-20 oraz dwutrybowy panel Gradio z parserem 3D-TBP.
 
 Aby uruchomić wszystkie testy:
 
@@ -449,7 +470,17 @@ python -m src.models.efficientnet_b4 \
 
 Skrypt trenuje EfficientNet-B4 dla foldów 0–4, zapisuje checkpointy, logi CSV, predykcje JSON i embeddingi/prawdopodobieństwa OOF. Łączy OOF i uruchamia istniejący pipeline Late Fusion/Optuna na predykcjach EfficientNet. Wymaga pięciu predykcji DenseNet i wspólnych foldów, a nie uruchamia treningu podczas testów. Wyniki porównawcze zapisuje w `reports/architecture_comparison.csv` i `reports/architecture_comparison.md`; checkpointy i logi EfficientNet trafiają pod `models/efficientnet_b4/fold_{k}/`.
 
-### Krok 8: Ewaluacja Zero-Shot na zdjęciach ze smartfonów — PAD-UFES-20 (`pad_ufes_eval.py`)
+### Krok 8: Jednorazowa ewaluacja końcowa na zbiorze testowym (`evaluate_test_set.py`)
+
+Po zamrożeniu architektur, hiperparametrów i progów na walidacji krzyżowej przeprowadza się jednorazową, bezwyciekową ocenę 5-foldowych zespołów CNN oraz finalnego meta-klasyfikatora Late Fusion na odłożonym zbiorze testowym ISIC 2024 (`split == 'test'`, `N = 80 199` obrazów, 207 niewidzianych pacjentów):
+
+```bash
+python src/models/evaluate_test_set.py --batch-size 128 --num-workers 4
+```
+
+Wyniki zapisywane są w `reports/test_set_evaluation.md`, `reports/test_set_metrics.csv`, `reports/test_set_predictions_summary.json` oraz na wykresie `figures/test_set_evaluation.png`.
+
+### Krok 9: Ewaluacja Zero-Shot na zdjęciach ze smartfonów — PAD-UFES-20 (`pad_ufes_eval.py`)
 
 Skrypt ocenia bez douczania (*zero-shot*) 5-foldowe zespoły `DenseNet-121` i `EfficientNet-B4` wytrenowane na ISIC 2024 na zewnętrznym zbiorze 2 298 zdjęć klinicznych ze smartfonów **PAD-UFES-20** (ilościowa analiza *Covariate / Domain Shift* do sekcji „Ograniczenia Modelu”):
 
@@ -463,7 +494,7 @@ python -m src.models.pad_ufes_eval --device mps --num-workers 6
 
 Wyniki zapisywane są w `reports/pad_ufes_20_domain_shift.md`, `reports/pad_ufes_20_metrics.csv` oraz na wykresie 300 DPI `figures/pad_ufes_20_domain_shift.png`.
 
-### Krok 9: Interaktywny panel diagnostyczny Gradio i wdrożenie na Hugging Face Spaces (`app.py`)
+### Krok 10: Interaktywny panel diagnostyczny Gradio i wdrożenie na Hugging Face Spaces (`app.py`)
 
 Aplikacja `app.py` udostępnia panel dla lekarza oparty o `gr.Blocks()` i `gr.Examples()`, łączący obraz dermatoskopowy z metadanymi klinicznymi (wiek, średnica zmiany, płeć, lokalizacja anatomiczna, liczba zmian pacjenta) w predykcję **Late Fusion** oraz wizualizację **Grad-CAM**.
 
@@ -525,29 +556,30 @@ python app.py --device cpu --port 7860
 
 ## 🔬 Metodologia badawcza
 
-1. **Przygotowanie danych (`src/data/dataset.py`, `old_notebooks/01_data_preparation.ipynb`):**
-   * Podział **Stratified Group K-Fold** zapobiegający przeciekowi danych na poziomie pacjenta (`lesion_id`).
-   * Augmentacja obrazów: `RandomResizedCrop`, odbicia lustrzane, `ColorJitter`, `RandomRotation`, normalizacja ImageNet.
+1. **EDA kliniczna i bezwyciekowy podział danych (`01_clinical_eda.ipynb`, `src/data/prepare_splits.py`):**
+   * Analiza pełnego zbioru ISIC 2024 SLICE-3D (401 059 wycinków 3D-TBP od 1 042 pacjentów; testy $\chi^2$ i Kruskala-Wallisa; eksport do `figures/eda/` i `reports/clinical_eda_statistics.md`).
+   * Wieloklasowa taksonomia 7 klas (`iddx_2` z kategorią `Benign (unspecified)`), twardy podział 80/20 na `train_val` ($N = 320\,786$) i odłożony zbiór testowy ($N = 80\,199$) oraz 5-foldowy `StratifiedGroupKFold` grupowany po `patient_id` (zero przecieku pacjentów).
 
-2. **Dwuetapowe uczenie transferowe (`src/models/trainer.py`, `old_notebooks/02_densente_training.ipynb`):**
-   * **Etap 1 (Rozgrzewka głowicy):** Ekstraktor cech zamrożony, trening głowicy `Dropout(0.5) + Linear(1024, 8)` z wyższym LR (`1e-3`).
-   * **Etap 2 (Dostrajanie głębokie):** Odmrożenie ostatnich bloków konwolucyjnych (`denseblock3`, `transition3`, `denseblock4`, `norm5`) z niskim LR (`3e-5`) i schedulerem `ReduceLROnPlateau`.
-   * Ważona funkcja straty `CrossEntropyLoss` z wagami $w_c = \frac{1}{\sqrt{N_c}}$ oraz Label Smoothing (0.1).
-   * Zapis najlepszego stanu w oparciu o metrykę **MCC (Matthews Correlation Coefficient)**.
+2. **Dwuetapowe uczenie transferowe CNN i eksperyment U-Net (`src/models/trainer.py`, `efficientnet_b4.py`, `unet_segmentation.py`):**
+   * Skalowanie z zachowaniem proporcji (`LongestMaxSize` + `PadIfNeeded(16)` do $160\times 160\text{ px}$), próbkowanie zbalansowane `BalancedEpochSampler` (15:1) oraz ważona funkcja straty `CrossEntropyLoss` ($w_c \propto 1/\sqrt{N_{\text{eff}}}$).
+   * Porównanie **DenseNet-121** (baseline) vs **EfficientNet-B4** (challenger) oraz wariantu maskowanego **U-Net** (ResNet-34 trenowany na ISIC 2018 Task 1, `Val Dice = 0,8767`) — wykazano przewagę zwięzłego DenseNet-121 i znaczenie diagnostyczne otaczającej skóry.
 
-3. **Klasyfikatory hybrydowe (`old_notebooks/03_hybrid_models_training.ipynb`):**
-   * Wyciągnięcie wektorów cech z warstwy przedklasyfikacyjnej DenseNet (`src/models/densenet.py:get_densenet_extractor`).
-   * Trening klasyfikatorów **SVM** i **Random Forest** na wyekstrahowanych embeddingach.
+3. **Fuzja multimodalna i optymalizacja Optuna (`src/models/feature_fusion.py`, `late_fusion.py`, `train_gui_meta.py`):**
+   * Porównanie *Feature Fusion* (surowe 1024 cechy CNN vs `PCA(16)`) i *Late Fusion* (7 prawdopodobieństw OOF + 32 cechy morfometrii 3D-TBP + 15 cech wewnątrzpacjenckich *Ugly Duckling* `*_pat_z`).
+   * Optymalizacja bayesowska hiperparametrów **Optuna TPE** dla `HistGradientBoostingClassifier` z bezwyciekową kalibracją progu klasy dominującej oraz trening lekkiego 14-cechowego wariantu dla trybu uproszczonego GUI.
 
-4. **Porównanie statystyczne (`old_notebooks/04_models_comparison.ipynb`):**
-   * Test Friedmana oraz test post-hoc Nemenyiego potwierdzające istotną statystycznie przewagę podejścia hybrydowego (DenseNet + SVM) nad klasycznym softmaxem.
-
-5. **EDA kliniczna ISIC 2024 (`01_clinical_eda.ipynb`):**
-   * Analiza **wszystkich klas** (`iddx_1`: `Benign`, `Malignant`, `Indeterminate` oraz wszystkich 26 grup szczegółowych `iddx_3`), wieku, płci, lokalizacji anatomicznej, średnicy zmiany (`clin_size_long_diam_mm`) i braków danych; testy chi-kwadrat oraz Kruskala-Wallisa.
-   * Gdy brakuje CSV w `data/raw/`, pobiera automatycznie wyłącznie metadane, ground truth i suplement ISIC 2024 (bez obrazów) przez `src/data/download_data.py --metadata-only`; można też wskazać własne pliki zmiennymi `ISIC_2024_METADATA`, `ISIC_2024_GROUND_TRUTH` oraz `ISIC_2024_SUPPLEMENT`.
-   * Eksportuje pięć wykresów do `figures/eda/` oraz raport do `reports/clinical_eda_statistics.md`.
+4. **Wyjaśnialność (XAI), ewaluacja końcowa i przesunięcie domenowe (`shap_analysis.py`, `gradcam_analysis.py`, `evaluate_test_set.py`, `pad_ufes_eval.py`):**
+   * Globalne i lokalne wyjaśnienia `TreeSHAP` (MEL, BCC, korekty błędów CNN przez metadane) oraz bezwyciekowe mapy uwagi `Grad-CAM` (strict OOF per-fold + analiza 20 przypadków `FN_MEL`).
+   * Jednorazowa ewaluacja końcowa na zbiorze testowym ISIC 2024 ($N = 80\,199$) oraz ilościowy pomiar *Covariate / Domain Shift* metodą *zero-shot* na 2 298 zdjęciach ze smartfonów **PAD-UFES-20**.
 
 ---
 
-## 👤 Autor
-* **Rafał Wodziński** – Politechnika Krakowska
+## 👥 Autorzy
+
+Projekt zrealizowany w ramach przedmiotu **Uczenie Maszynowe w Diagnostyce Medycznej** na **Politechnice Krakowskiej** (Wydział Informatyki i Matematyki, 2026):
+
+* **Rafał Wodziński**
+* **Anna Tokarz**
+* **Julita Skorzycka**
+* **Bartłomiej Piwowar**
+* **Zuzanna Stajniak**
