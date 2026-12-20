@@ -48,6 +48,7 @@ from src.models.inference import (
     ClinicalMetadata,
     DiagnosticInferenceEngine,
     format_clinical_summary_markdown,
+    parse_tbp_metadata_file,
 )
 from src.utils.demo_examples import DEFAULT_EXAMPLES_DIR, load_gradio_examples
 
@@ -106,6 +107,12 @@ GRADCAM_TARGET_CHOICES = [
 ARCHITECTURE_CHOICES: Tuple[Tuple[str, str], ...] = (
     ("DenseNet-121 (domyślny)", "densenet121"),
     ("EfficientNet-B4 (challenger)", "efficientnet_b4"),
+)
+
+FUSION_MODE_CHOICES: Tuple[Tuple[str, str], ...] = (
+    ("Automatyczny (uproszczony / pełny po wgraniu 3D-TBP)", "auto"),
+    ("Uproszczony (obraz + 5 cech wywiadu)", "simplified"),
+    ("Pełny 3D-TBP (61 cech — z pliku JSON/CSV)", "full_3d_tbp"),
 )
 
 CLINICAL_FORM_CSS = """
@@ -475,9 +482,12 @@ def run_diagnosis(
     apply_prior_calibration: bool,
     gradcam_view_mode: str,
     registry: EngineRegistry,
+    fusion_mode: str = "auto",
+    tbp_metadata_file: Optional[Union[str, Path]] = None,
 ) -> Tuple[str, Dict[str, float], Dict[str, float], Optional[np.ndarray], str]:
     """
-    Główna funkcja zwrotna panelu Gradio: przyjmuje obraz i metadane kliniczne,
+    Główna funkcja zwrotna panelu Gradio: przyjmuje obraz i metadane kliniczne
+    (oraz opcjonalnie plik JSON/CSV z pełnymi cechami skanera 3D-TBP),
     zwraca kartę podsumowania ryzyka, rozkłady prawdopodobieństw (Fuzja oraz CNN),
     wizualizację Grad-CAM oraz aktualny pasek statusu.
     """
@@ -506,6 +516,23 @@ def run_diagnosis(
             status_md,
         )
 
+    extra_tbp_features: Dict[str, Any] = {}
+    if tbp_metadata_file:
+        try:
+            _, extra_tbp_features = parse_tbp_metadata_file(tbp_metadata_file)
+        except Exception as exc:
+            logger.warning("Błąd wczytywania pliku metadanych 3D-TBP: %s", exc)
+            return (
+                '<div style="border:1px solid rgba(185,28,28,0.35);border-left:4px solid #b91c1c;'
+                'border-radius:8px;padding:12px 14px;font-size:0.86rem;">'
+                "<strong>Błąd pliku metadanych 3D-TBP:</strong> nie udało się wczytać pliku JSON/CSV "
+                f"({html.escape(str(exc))}).</div>",
+                {},
+                {},
+                None,
+                status_md,
+            )
+
     norm_sex = _normalize_sex_input(sex)
     metadata = ClinicalMetadata(
         age_approx=None if age_is_missing else float(age_approx),
@@ -515,6 +542,7 @@ def run_diagnosis(
         patient_lesion_count=int(patient_lesion_count),
         age_is_missing=bool(age_is_missing),
         sex_is_missing=norm_sex == "unknown",
+        extra_tbp_features=extra_tbp_features,
     )
 
     target_arg = None if gradcam_target == AUTO_GRADCAM_OPTION else gradcam_target
@@ -524,6 +552,7 @@ def run_diagnosis(
             metadata=metadata,
             gradcam_target=target_arg,
             apply_prior_calibration=bool(apply_prior_calibration),
+            fusion_mode=fusion_mode,
         )
     except Exception as exc:
         logger.warning("Błąd walidacji lub wnioskowania dla obrazu: %s", exc)
@@ -567,6 +596,8 @@ def stream_diagnosis(
     apply_prior_calibration: bool,
     gradcam_view_mode: str,
     registry: EngineRegistry,
+    fusion_mode: str = "auto",
+    tbp_metadata_file: Optional[Union[str, Path]] = None,
 ) -> Iterator[Tuple[str, Dict[str, float], Dict[str, float], Optional[np.ndarray], str, Any, Any]]:
     """
     Generator dla zdarzenia kliknięcia w Gradio:
@@ -598,6 +629,8 @@ def stream_diagnosis(
         apply_prior_calibration=apply_prior_calibration,
         gradcam_view_mode=gradcam_view_mode,
         registry=registry,
+        fusion_mode=fusion_mode,
+        tbp_metadata_file=tbp_metadata_file,
     )
     has_results = cam_image is not None and bool(fusion_probs)
     rendered_summary = "" if image is None else (RESULTS_HEADER_HTML + summary_md)
@@ -746,6 +779,17 @@ def build_demo(
                     value=AUTO_GRADCAM_OPTION,
                     label="Klasa docelowa mapy Grad-CAM",
                 )
+            with gr.Row():
+                fusion_mode_dropdown = gr.Dropdown(
+                    choices=list(FUSION_MODE_CHOICES),
+                    value="auto",
+                    label="Tryb fuzji Late Fusion",
+                )
+                tbp_metadata_input = gr.File(
+                    label="Opcjonalne metadane skanera 3D-TBP (JSON / CSV — pełny model 61 cech)",
+                    file_types=[".json", ".csv"],
+                    type="filepath",
+                )
 
         # 2. ŚRODEK: Raport z analizy na pełną szerokość (całkowicie ukryty dopóki brak analizy)
         summary_output = _html_component("")
@@ -795,6 +839,8 @@ def build_demo(
             lesion_cnt: int,
             arch: str,
             cam_target: str,
+            f_mode: str,
+            tbp_file: Optional[str],
         ) -> Iterator[Tuple[str, Dict[str, float], Dict[str, float], Optional[np.ndarray], str, Any, Any]]:
             yield from stream_diagnosis(
                 image=img,
@@ -809,7 +855,59 @@ def build_demo(
                 apply_prior_calibration=True,
                 gradcam_view_mode=DEFAULT_GRADCAM_VIEW,
                 registry=active_registry,
+                fusion_mode=f_mode,
+                tbp_metadata_file=tbp_file,
             )
+
+        def _sync_form_from_tbp_file(tbp_file: Optional[str]) -> Tuple[Any, ...]:
+            if not tbp_file:
+                return (
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                )
+            try:
+                overrides, _ = parse_tbp_metadata_file(tbp_file)
+            except Exception:
+                return (
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                )
+
+            age_upd = (
+                gr.update(value=float(overrides["age_approx"]), interactive=True)
+                if "age_approx" in overrides
+                else gr.update()
+            )
+            age_miss_upd = False if "age_approx" in overrides else gr.update()
+            diam_upd = (
+                gr.update(value=float(np.clip(overrides["clin_size_long_diam_mm"], 0.5, 30.0)))
+                if "clin_size_long_diam_mm" in overrides
+                else gr.update()
+            )
+            sex_upd = (
+                gr.update(value=_normalize_sex_input(overrides["sex"]))
+                if "sex" in overrides
+                else gr.update()
+            )
+            site_upd = (
+                gr.update(value=_normalize_site_input(overrides["anatom_site_general"]))
+                if "anatom_site_general" in overrides
+                else gr.update()
+            )
+            cnt_upd = (
+                gr.update(value=int(np.clip(overrides["patient_lesion_count"], 1, 2000)))
+                if "patient_lesion_count" in overrides
+                else gr.update()
+            )
+            return age_upd, age_miss_upd, diam_upd, sex_upd, site_upd, cnt_upd
 
         def _clear_callback() -> Tuple[Any, ...]:
             default_status = format_status_banner(active_registry.get(resolved_default_arch))
@@ -823,6 +921,8 @@ def build_demo(
                 1,
                 resolved_default_arch,
                 AUTO_GRADCAM_OPTION,
+                "auto",
+                None,
                 "",
                 {},
                 {},
@@ -889,6 +989,20 @@ def build_demo(
             outputs=[status_banner],
         )
 
+        tbp_metadata_input.change(
+            fn=_sync_form_from_tbp_file,
+            inputs=[tbp_metadata_input],
+            outputs=[
+                age_slider,
+                age_missing_cb,
+                diameter_slider,
+                sex_input,
+                site_input,
+                lesion_count_slider,
+            ],
+            show_progress="hidden",
+        )
+
         analyze_btn.click(
             fn=_predict_callback,
             inputs=[
@@ -901,6 +1015,8 @@ def build_demo(
                 lesion_count_slider,
                 architecture_dropdown,
                 gradcam_target_dropdown,
+                fusion_mode_dropdown,
+                tbp_metadata_input,
             ],
             outputs=[
                 summary_output,
@@ -928,6 +1044,8 @@ def build_demo(
                 lesion_count_slider,
                 architecture_dropdown,
                 gradcam_target_dropdown,
+                fusion_mode_dropdown,
+                tbp_metadata_input,
                 summary_output,
                 fusion_label,
                 cnn_label,

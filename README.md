@@ -465,9 +465,16 @@ Wyniki zapisywane są w `reports/pad_ufes_20_domain_shift.md`, `reports/pad_ufes
 
 ### Krok 9: Interaktywny panel diagnostyczny Gradio i wdrożenie na Hugging Face Spaces (`app.py`)
 
-Aplikacja `app.py` udostępnia panel dla lekarza oparty o `gr.Blocks()` i `gr.Examples()`, łączący obraz dermatoskopowy z metadanymi klinicznymi (wiek, średnica zmiany, płeć, lokalizacja anatomiczna, liczba zmian pacjenta) w predykcję **Late Fusion** oraz wizualizację **Grad-CAM**:
+Aplikacja `app.py` udostępnia panel dla lekarza oparty o `gr.Blocks()` i `gr.Examples()`, łączący obraz dermatoskopowy z metadanymi klinicznymi (wiek, średnica zmiany, płeć, lokalizacja anatomiczna, liczba zmian pacjenta) w predykcję **Late Fusion** oraz wizualizację **Grad-CAM**.
+
+Panel wspiera **dwa tryby fuzji Late Fusion** (przełączane automatycznie lub ręcznie w sekcji *Ustawienia modelu i wyjaśnialności*):
+- **Tryb uproszczony (domyślny dla pojedynczego zdjęcia + 5 cech wywiadu):** wykorzystuje lekki, 14-cechowy meta-klasyfikator `models/meta_classifier_gui.joblib` (lub `models/efficientnet_b4/late_fusion/meta_classifier_gui.joblib`), trenowany na 5-foldowych predykcjach OOF wyłącznie na 7 prawdopodobieństwach CNN i 5 polach formularza — bez zniekształceń wynikających z imputacji 47 nieobserwowanych cech skanera 3D-TBP.
+- **Tryb pełny 3D-TBP (61 cech):** aktywowany po wgraniu opcjonalnego pliku rekordu `.json` lub `.csv` z cechami morfometrycznymi `tbp_lv_*` oraz kontekstem wewnątrzpacjenckim `*_pat_z` (*Ugly Duckling*) — korzysta z pełnego modelu `models/meta_classifier_best.joblib`.
 
 ```bash
+# (Jednorazowo po treningu OOF) Wygenerowanie uproszczonych meta-klasyfikatorów GUI:
+python -m src.models.train_gui_meta --architecture both
+
 # Uruchomienie lokalne (automatycznie wykrywa wagi w models/ lub startuje w trybie demonstracyjnym):
 python app.py
 
@@ -475,7 +482,7 @@ python app.py
 python app.py --device cpu --port 7860
 ```
 
-- Jeśli w katalogu `models/` znajdują się pobrane artefakty (`DenseNet-121_fold0.pth` i `meta_classifier_best.joblib`, lub dla `EfficientNet-B4` odpowiednio `EfficientNet-B4_fold0.pth` i `models/efficientnet_b4/late_fusion/meta_classifier_best.joblib`), panel korzysta z pełnego wytrenowanego potoku ISIC 2024 wraz z kalibracją progu z `reports/optuna_best_params.json`.
+- Jeśli w katalogu `models/` znajdują się pobrane artefakty (`DenseNet-121_fold0.pth`, `meta_classifier_gui.joblib` oraz `meta_classifier_best.joblib` — lub analogicznie dla `EfficientNet-B4`), panel korzysta z pełnego wytrenowanego potoku ISIC 2024 wraz z kalibracją progów (`models/gui_meta_params.json` / `reports/optuna_best_params.json`).
 - W przypadku braku wag lokalnych można wskazać repozytorium na Hugging Face Hub zmienną `HF_MODEL_REPO_ID` oraz opcjonalnie `HF_MODEL_REVISION` (szczegóły w `docs/hf_spaces_deployment.md` oraz odchudzonym pliku CPU `requirements-hf.txt`).
 
 ### Dostępne parametry CLI (`train.py --help`):

@@ -128,6 +128,19 @@ class ClinicalMetadata:
     patient_lesion_count: int = 1
     age_is_missing: bool = False
     sex_is_missing: bool = False
+    extra_tbp_features: Dict[str, Any] = field(default_factory=dict)
+
+    def has_tbp_context(self) -> bool:
+        """Zwraca True, gdy przekazano co najmniej jedną cechę skanera 3D-TBP lub `*_pat_z`."""
+        for key, val in self.extra_tbp_features.items():
+            if not (str(key).startswith("tbp_") or str(key).endswith("_pat_z")):
+                continue
+            try:
+                if val is not None and np.isfinite(float(val)):
+                    return True
+            except (TypeError, ValueError):
+                continue
+        return False
 
     def normalized_sex(self) -> Optional[str]:
         cleaned = str(self.sex or "").strip().lower()
@@ -157,6 +170,7 @@ class CalibrationConfig:
     majority_prior_scale: float = 1.0
     majority_class_idx: int = 0
     malignant_threshold: float = DEFAULT_MALIGNANT_THRESHOLD
+    malignant_high_threshold: Optional[float] = None
 
 
 @dataclass
@@ -191,6 +205,10 @@ class PredictionResult:
     meta_is_demo: bool = False
     imputed_tbp_count: int = 0
     neutral_pat_z_count: int = 0
+    provided_tbp_count: int = 0
+    provided_pat_z_count: int = 0
+    fusion_mode_used: str = "full_3d_tbp"
+    malignant_high_threshold: Optional[float] = None
     warnings: List[str] = field(default_factory=list)
 
 
@@ -241,6 +259,115 @@ def discover_optuna_params_path(
     return None
 
 
+def discover_gui_params_path(
+    architecture: str = "densenet121",
+    models_dir: Union[str, Path] = PROJECT_ROOT / "models",
+    explicit_path: Optional[Union[str, Path]] = None,
+) -> Optional[Path]:
+    """Wyszukuje plik kalibracji `gui_meta_params.json` dla uproszczonego meta-klasyfikatora GUI."""
+    if explicit_path is not None:
+        return Path(explicit_path)
+
+    base = Path(models_dir)
+    if architecture == "efficientnet_b4":
+        candidates = [
+            base / "efficientnet_b4" / "late_fusion" / "gui_meta_params.json",
+            base / "efficientnet_b4" / "gui_meta_params.json",
+            base / "gui_meta_params_efficientnet_b4.json",
+        ]
+    else:
+        candidates = [
+            base / "gui_meta_params.json",
+            PROJECT_ROOT / "reports" / "gui_meta_params.json",
+        ]
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def parse_tbp_metadata_file(
+    file_path: Union[str, Path],
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """
+    Wczytuje opcjonalny rekord metadanych skanera 3D-TBP (`.json` lub 1-wierszowy `.csv`).
+
+    Zwraca krotkę `(form_overrides, extra_tbp_features)`:
+    - `form_overrides`: podstawowe pola kliniczne (`age_approx`, `clin_size_long_diam_mm`,
+      `sex`, `anatom_site_general`, `patient_lesion_count`), jeśli obecne w pliku,
+    - `extra_tbp_features`: wszystkie liczbowe cechy `tbp_*` oraz `*_pat_z`.
+    """
+    path = Path(file_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Nie znaleziono pliku metadanych 3D-TBP: {path}")
+
+    suffix = path.suffix.lower()
+    record: Dict[str, Any]
+    if suffix == ".json":
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(payload, list):
+            if not payload or not isinstance(payload[0], dict):
+                raise ValueError(
+                    "Plik JSON z metadanymi 3D-TBP musi zawierać obiekt lub niepustą listę obiektów."
+                )
+            record = payload[0]
+        elif isinstance(payload, dict):
+            record = payload
+        else:
+            raise ValueError("Nieprawidłowy format JSON — oczekiwano słownika cech.")
+    elif suffix == ".csv":
+        df = pd.read_csv(path, nrows=1)
+        if df.empty:
+            raise ValueError("Plik CSV z metadanymi 3D-TBP nie zawiera żadnego wiersza.")
+        record = df.iloc[0].to_dict()
+    else:
+        raise ValueError(
+            f"Nieobsługiwane rozszerzenie pliku metadanych '{suffix}' (dozwolone: .json, .csv)."
+        )
+
+    form_overrides: Dict[str, Any] = {}
+    extra_tbp: Dict[str, Any] = {}
+
+    for key, val in record.items():
+        k = str(key).strip()
+        if val is None or (isinstance(val, float) and not np.isfinite(val)):
+            continue
+        if isinstance(val, str) and val.strip() == "":
+            continue
+
+        if k in {"age_approx", "clin_size_long_diam_mm"}:
+            try:
+                fval = float(val)
+                if np.isfinite(fval):
+                    form_overrides[k] = fval
+            except (TypeError, ValueError):
+                pass
+        elif k in {"sex", "anatom_site_general"}:
+            form_overrides[k] = str(val).strip().lower()
+        elif k == "patient_lesion_count_raw":
+            try:
+                form_overrides["patient_lesion_count"] = max(1, int(round(float(val))))
+            except (TypeError, ValueError):
+                pass
+        elif k == "patient_lesion_count" and "patient_lesion_count" not in form_overrides:
+            try:
+                fval = float(val)
+                if np.isfinite(fval) and fval >= 1.0:
+                    form_overrides["patient_lesion_count"] = max(1, int(round(fval)))
+            except (TypeError, ValueError):
+                pass
+        elif k.startswith("tbp_") or k.endswith("_pat_z"):
+            try:
+                fval = float(val)
+                if np.isfinite(fval):
+                    extra_tbp[k] = fval
+            except (TypeError, ValueError):
+                continue
+
+    return form_overrides, extra_tbp
+
+
 def load_calibration_config(
     optuna_params_path: Optional[Union[str, Path]] = DEFAULT_OPTUNA_PARAMS_PATH,
 ) -> CalibrationConfig:
@@ -255,11 +382,19 @@ def load_calibration_config(
         scale = float(payload.get("majority_prior_scale_median", 1.0))
         maj_idx = int(payload.get("majority_class_idx", 0))
         mal_metrics = payload.get("best_malignant_metrics") or {}
-        threshold = float(mal_metrics.get("malignant_best_threshold", DEFAULT_MALIGNANT_THRESHOLD))
+        threshold = float(
+            mal_metrics.get(
+                "malignant_screening_threshold",
+                mal_metrics.get("malignant_best_threshold", DEFAULT_MALIGNANT_THRESHOLD),
+            )
+        )
+        high_thr_raw = mal_metrics.get("malignant_high_threshold")
+        high_thr = float(high_thr_raw) if high_thr_raw is not None else None
         return CalibrationConfig(
             majority_prior_scale=scale,
             majority_class_idx=maj_idx,
             malignant_threshold=threshold,
+            malignant_high_threshold=high_thr,
         )
     except (OSError, ValueError, TypeError):
         return CalibrationConfig()
@@ -308,11 +443,15 @@ def resolve_hf_hub_artifact(
 def classify_risk_level(
     malignant_prob: float,
     threshold: float = DEFAULT_MALIGNANT_THRESHOLD,
+    high_threshold: Optional[float] = None,
 ) -> Tuple[str, str]:
     """Mapuje prawdopodobieństwo złośliwości na trójstopniowy komunikat triage klinicznego."""
     prob = float(malignant_prob)
     low_cut = max(float(threshold), 0.01)
-    high_cut = max(0.25, low_cut * 5.0)
+    if high_threshold is not None:
+        high_cut = max(float(high_threshold), low_cut * 2.0)
+    else:
+        high_cut = max(0.25, low_cut * 5.0)
     if prob >= high_cut:
         return "WYSOKIE RYZYKO", "Pilna ocena dermatoskopowa / rozważenie biopsji"
     if prob >= low_cut:
@@ -328,6 +467,7 @@ def format_clinical_summary_markdown(
     level, recommendation = classify_risk_level(
         result.malignant_raw_probability,
         threshold=result.malignant_threshold,
+        high_threshold=result.malignant_high_threshold,
     )
     palette = {
         "WYSOKIE RYZYKO": ("#b91c1c", "rgba(185, 28, 28, 0.10)"),
@@ -348,11 +488,18 @@ def format_clinical_summary_markdown(
     diam_str = f"{metadata.normalized_diameter():.1f} mm"
     lesion_cnt = max(1, int(metadata.patient_lesion_count))
 
-    fusion_source = (
-        "Late Fusion (.joblib)"
-        if result.used_meta_classifier
-        else "fuzja heurystyczna (brak .joblib)"
-    )
+    if result.used_meta_classifier:
+        if result.fusion_mode_used == "simplified_clinical":
+            fusion_source = "Late Fusion — tryb uproszczony (obraz + 5 cech klinicznych, .joblib)"
+        elif result.provided_tbp_count > 0 or result.provided_pat_z_count > 0:
+            fusion_source = (
+                f"Late Fusion — pełny 3D-TBP ({result.provided_tbp_count} cech TBP + "
+                f"{result.provided_pat_z_count} cech Ugly Duckling, .joblib)"
+            )
+        else:
+            fusion_source = "Late Fusion (.joblib)"
+    else:
+        fusion_source = "fuzja heurystyczna (brak .joblib)"
 
     esc_level = html.escape(level)
     esc_rec = html.escape(recommendation)
@@ -551,6 +698,39 @@ def discover_meta_classifier(
     return None
 
 
+def discover_gui_meta_classifier(
+    architecture: str = "densenet121",
+    models_dir: Union[str, Path] = PROJECT_ROOT / "models",
+    explicit_path: Optional[Union[str, Path]] = None,
+) -> Optional[Path]:
+    """
+    Wyszukuje uproszczony meta-klasyfikator GUI (`.joblib`) trenowany wyłącznie na
+    prawdopodobieństwach CNN i 5 cechach formularza klinicznego (bez 3D-TBP i `*_pat_z`).
+    """
+    if explicit_path is not None:
+        path = Path(explicit_path)
+        if path.is_file():
+            return path
+
+    base = Path(models_dir)
+    if architecture == "efficientnet_b4":
+        candidates = (
+            base / "efficientnet_b4" / "late_fusion" / "meta_classifier_gui.joblib",
+            base / "efficientnet_b4" / "meta_classifier_gui.joblib",
+            base / "meta_classifier_gui_efficientnet_b4.joblib",
+        )
+    else:
+        candidates = (
+            base / "meta_classifier_gui.joblib",
+            base / "late_fusion_gui.joblib",
+        )
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _validate_rgb_dimensions(height: int, width: int) -> None:
     if height < MIN_IMAGE_DIM or width < MIN_IMAGE_DIM:
         raise ValueError(
@@ -642,10 +822,11 @@ def _build_meta_feature_frame_with_stats(
     class_names: Sequence[str],
     metadata: ClinicalMetadata,
     pipeline: Any,
-) -> Tuple[pd.DataFrame, int, int]:
+) -> Tuple[pd.DataFrame, int, int, int, int]:
     """
     Konstruuje 1-wierszową ramkę `pd.DataFrame` zgodną ze schematem `Pipeline` Late Fusion
-    oraz zwraca liczniki kolumn 3D-TBP uzupełnianych medianą i zneutralizowanych cech `*_pat_z`.
+    oraz zwraca liczniki kolumn:
+    `(imputed_tbp_count, neutral_pat_z_count, provided_tbp_count, provided_pat_z_count)`.
     """
     expected_cols, cat_cols, prob_cols = _extract_expected_pipeline_columns(pipeline)
     cat_set = set(cat_cols)
@@ -681,15 +862,37 @@ def _build_meta_feature_frame_with_stats(
         "patient_lesion_count": lesion_count_log,
     }
 
+    extra_tbp = metadata.extra_tbp_features or {}
+
     if not expected_cols:
         expected_cols = list(known_values.keys())
 
     row: Dict[str, Any] = {}
     imputed_tbp_count = 0
     neutral_pat_z_count = 0
+    provided_tbp_count = 0
+    provided_pat_z_count = 0
+
     for col in expected_cols:
         if col in known_values:
             row[col] = known_values[col]
+        elif col in extra_tbp and extra_tbp[col] is not None:
+            try:
+                fval = float(extra_tbp[col])
+                if np.isfinite(fval):
+                    row[col] = fval
+                    if col.endswith("_pat_z"):
+                        provided_pat_z_count += 1
+                    elif col.startswith("tbp_"):
+                        provided_tbp_count += 1
+                    continue
+            except (TypeError, ValueError):
+                pass
+            row[col] = 0.0 if col.endswith("_pat_z") else np.nan
+            if col.endswith("_pat_z"):
+                neutral_pat_z_count += 1
+            elif col.startswith("tbp_"):
+                imputed_tbp_count += 1
         elif col.endswith("_pat_z"):
             # Dla pojedynczej badanej zmiany neutralny z-score wewnątrz pacjenta wynosi 0.0
             row[col] = 0.0
@@ -708,7 +911,7 @@ def _build_meta_feature_frame_with_stats(
             df[col] = df[col].astype(object)
         else:
             df[col] = pd.to_numeric(df[col], errors="coerce").astype(np.float64)
-    return df, imputed_tbp_count, neutral_pat_z_count
+    return df, imputed_tbp_count, neutral_pat_z_count, provided_tbp_count, provided_pat_z_count
 
 
 def build_meta_feature_frame(
@@ -722,7 +925,7 @@ def build_meta_feature_frame(
     wytrenowanego potoku `meta_classifier_best.joblib` (w tym opcjonalnych kolumn
     3D-TBP oraz wewnątrzpacjenckich cech *Ugly Duckling*).
     """
-    df, _, _ = _build_meta_feature_frame_with_stats(
+    df, _, _, _, _ = _build_meta_feature_frame_with_stats(
         cnn_probs=cnn_probs,
         class_names=class_names,
         metadata=metadata,
@@ -777,9 +980,11 @@ class DiagnosticInferenceEngine:
         architecture: str = "densenet121",
         weights_path: Optional[Union[str, Path]] = None,
         meta_model_path: Optional[Union[str, Path]] = None,
+        gui_meta_model_path: Optional[Union[str, Path]] = None,
         class_weights_path: Optional[Union[str, Path]] = None,
         models_dir: Union[str, Path] = PROJECT_ROOT / "models",
         optuna_params_path: Optional[Union[str, Path]] = None,
+        gui_params_path: Optional[Union[str, Path]] = None,
         hf_repo_id: Optional[str] = None,
         img_size: int = DEFAULT_IMG_SIZE,
         device: Optional[Union[torch.device, str]] = None,
@@ -807,6 +1012,17 @@ class DiagnosticInferenceEngine:
             explicit_path=optuna_params_path,
         )
         self.calibration = load_calibration_config(resolved_optuna_path)
+
+        resolved_gui_params_path = discover_gui_params_path(
+            architecture=self.architecture,
+            models_dir=self.models_dir,
+            explicit_path=gui_params_path,
+        )
+        self.gui_calibration = (
+            load_calibration_config(resolved_gui_params_path)
+            if resolved_gui_params_path is not None
+            else self.calibration
+        )
         self.transform = get_pad_to_16_transforms(
             max_size=self.img_size,
             pad_divisor=16,
@@ -854,14 +1070,52 @@ class DiagnosticInferenceEngine:
                     self.meta_model_path = candidate_path
                     break
 
+        self.gui_meta_model_path: Optional[Path] = (
+            discover_gui_meta_classifier(
+                architecture=self.architecture,
+                models_dir=self.models_dir,
+                explicit_path=gui_meta_model_path,
+            )
+            if (meta_model_path is None or gui_meta_model_path is not None)
+            else None
+        )
+        if self.gui_meta_model_path is None and meta_model_path is None:
+            hub_gui_candidates = (
+                ("meta_classifier_gui.joblib",)
+                if self.architecture == "densenet121"
+                else (
+                    "efficientnet_b4/late_fusion/meta_classifier_gui.joblib",
+                    "meta_classifier_gui_efficientnet_b4.joblib",
+                )
+            )
+            for hub_gui_name in hub_gui_candidates:
+                candidate_path = resolve_hf_hub_artifact(
+                    filename=hub_gui_name,
+                    repo_id=self.hf_repo_id,
+                )
+                if candidate_path is not None:
+                    self.gui_meta_model_path = candidate_path
+                    break
+
         self.warnings: List[str] = []
         self.cnn_is_demo: bool = False
         self.meta_is_demo: bool = False
         self.model: nn.Module = self._load_cnn_model(allow_demo_fallback=allow_demo_fallback)
+        self.gui_meta_pipeline: Optional[Any] = self._load_optional_pipeline(self.gui_meta_model_path)
         self.meta_pipeline: Optional[Any] = self._load_meta_pipeline(
-            allow_demo_fallback=allow_demo_fallback
+            allow_demo_fallback=allow_demo_fallback or (self.gui_meta_pipeline is not None)
         )
+        if self.meta_pipeline is None and self.gui_meta_pipeline is not None:
+            self.meta_is_demo = False
         self.is_demo_mode: bool = self.cnn_is_demo or self.meta_is_demo
+
+    def _load_optional_pipeline(self, path: Optional[Path]) -> Optional[Any]:
+        if path is not None and path.is_file():
+            try:
+                return joblib.load(path)
+            except Exception as exc:
+                logger.warning("Nie udało się wczytać uproszczonego meta-klasyfikatora '%s': %s", path, exc)
+        return None
 
     def _load_cnn_model(self, allow_demo_fallback: bool) -> nn.Module:
         if self.cnn_weights_path is not None and self.cnn_weights_path.is_file():
@@ -959,25 +1213,72 @@ class DiagnosticInferenceEngine:
             probs = torch.softmax(logits, dim=1)[0].detach().cpu().numpy()
         return np.asarray(probs, dtype=np.float64)
 
+    def _select_fusion_pipeline(
+        self,
+        metadata: ClinicalMetadata,
+        fusion_mode: str = "auto",
+    ) -> Tuple[Optional[Any], CalibrationConfig, str]:
+        """Wybiera właściwy meta-klasyfikator i kalibrację (uproszczony 5-cechowy vs pełny 3D-TBP)."""
+        mode = str(fusion_mode or "auto").strip().lower()
+        if mode == "full_3d_tbp":
+            if self.meta_pipeline is not None:
+                return self.meta_pipeline, self.calibration, "full_3d_tbp"
+            if self.gui_meta_pipeline is not None:
+                return self.gui_meta_pipeline, self.gui_calibration, "simplified_clinical"
+            return None, self.calibration, "demo_heuristic"
+
+        if mode == "simplified":
+            if self.gui_meta_pipeline is not None:
+                return self.gui_meta_pipeline, self.gui_calibration, "simplified_clinical"
+            if self.meta_pipeline is not None:
+                return self.meta_pipeline, self.calibration, "full_3d_tbp"
+            return None, self.calibration, "demo_heuristic"
+
+        # Tryb automatyczny: pełny 3D-TBP gdy przekazano cechy tbp_*/pat_z, w przeciwnym razie uproszczony GUI
+        if metadata.has_tbp_context() and self.meta_pipeline is not None:
+            return self.meta_pipeline, self.calibration, "full_3d_tbp"
+        if self.gui_meta_pipeline is not None:
+            return self.gui_meta_pipeline, self.gui_calibration, "simplified_clinical"
+        if self.meta_pipeline is not None:
+            return self.meta_pipeline, self.calibration, "full_3d_tbp"
+        return None, self.calibration, "demo_heuristic"
+
     def _predict_fusion(
         self,
         cnn_probs: np.ndarray,
         metadata: ClinicalMetadata,
-    ) -> Tuple[np.ndarray, bool, int, int]:
-        if self.meta_pipeline is None:
-            return _heuristic_demo_fusion(cnn_probs, self.class_names, metadata), False, 0, 0
+        fusion_mode: str = "auto",
+    ) -> Tuple[np.ndarray, bool, int, int, int, int, CalibrationConfig, str]:
+        active_pipeline, active_cal, mode_used = self._select_fusion_pipeline(metadata, fusion_mode)
+        if active_pipeline is None:
+            return (
+                _heuristic_demo_fusion(cnn_probs, self.class_names, metadata),
+                False,
+                0,
+                0,
+                0,
+                0,
+                active_cal,
+                "demo_heuristic",
+            )
 
-        feature_df, imputed_tbp, neutral_pat_z = _build_meta_feature_frame_with_stats(
+        (
+            feature_df,
+            imputed_tbp,
+            neutral_pat_z,
+            provided_tbp,
+            provided_pat_z,
+        ) = _build_meta_feature_frame_with_stats(
             cnn_probs=cnn_probs,
             class_names=self.class_names,
             metadata=metadata,
-            pipeline=self.meta_pipeline,
+            pipeline=active_pipeline,
         )
-        raw_probs = np.asarray(self.meta_pipeline.predict_proba(feature_df), dtype=np.float64)[0]
+        raw_probs = np.asarray(active_pipeline.predict_proba(feature_df), dtype=np.float64)[0]
 
         # Dopasowanie kolejności klas z estymatora sklearn (`classes_`) do kanonicznej listy klas
         aligned = np.zeros(len(self.class_names), dtype=np.float64)
-        estimator_classes = getattr(self.meta_pipeline, "classes_", None)
+        estimator_classes = getattr(active_pipeline, "classes_", None)
         if estimator_classes is not None and len(estimator_classes) == len(raw_probs):
             for col_i, cls_id in enumerate(estimator_classes):
                 idx = int(cls_id)
@@ -990,7 +1291,16 @@ class DiagnosticInferenceEngine:
         total = float(aligned.sum())
         if total > 0.0:
             aligned /= total
-        return aligned, True, imputed_tbp, neutral_pat_z
+        return (
+            aligned,
+            True,
+            imputed_tbp,
+            neutral_pat_z,
+            provided_tbp,
+            provided_pat_z,
+            active_cal,
+            mode_used,
+        )
 
     def _resolve_gradcam_target_index(
         self,
@@ -1020,6 +1330,7 @@ class DiagnosticInferenceEngine:
         metadata: Optional[ClinicalMetadata] = None,
         gradcam_target: Optional[Union[int, str]] = None,
         apply_prior_calibration: bool = True,
+        fusion_mode: str = "auto",
     ) -> PredictionResult:
         """
         Uruchamia pełny potok: preprocessing -> CNN -> Late Fusion -> Grad-CAM
@@ -1030,21 +1341,28 @@ class DiagnosticInferenceEngine:
 
         with self._infer_lock:
             cnn_probs = self._predict_cnn(input_tensor)
-            raw_fusion_probs, used_meta, imputed_tbp, neutral_pat_z = self._predict_fusion(
-                cnn_probs, meta
-            )
+            (
+                raw_fusion_probs,
+                used_meta,
+                imputed_tbp,
+                neutral_pat_z,
+                provided_tbp,
+                provided_pat_z,
+                active_cal,
+                mode_used,
+            ) = self._predict_fusion(cnn_probs, meta, fusion_mode=fusion_mode)
 
             prior_applied = False
             prior_adjusted_probs = raw_fusion_probs.copy()
             if (
                 apply_prior_calibration
                 and used_meta
-                and self.calibration.majority_prior_scale != 1.0
+                and active_cal.majority_prior_scale != 1.0
             ):
                 prior_adjusted_probs = apply_majority_prior_scale(
                     raw_fusion_probs.reshape(1, -1),
-                    scale=self.calibration.majority_prior_scale,
-                    majority_class=self.calibration.majority_class_idx,
+                    scale=active_cal.majority_prior_scale,
+                    majority_class=active_cal.majority_class_idx,
                 )[0]
                 prior_applied = True
 
@@ -1070,7 +1388,8 @@ class DiagnosticInferenceEngine:
         malignant_cnn_prob = float(np.clip(sum(cnn_probs[i] for i in mal_indices), 0.0, 1.0))
         risk_level, _ = classify_risk_level(
             malignant_raw_prob,
-            threshold=self.calibration.malignant_threshold,
+            threshold=active_cal.malignant_threshold,
+            high_threshold=active_cal.malignant_high_threshold,
         )
 
         cnn_prob_dict = {
@@ -1085,7 +1404,22 @@ class DiagnosticInferenceEngine:
         }
 
         call_warnings = list(self.warnings)
-        if imputed_tbp > 0 or neutral_pat_z > 0:
+        if mode_used == "simplified_clinical":
+            call_warnings.append(
+                "Aktywny tryb uproszczony (obraz CNN + 5 cech wywiadu klinicznego — bez nieobserwowanych cech skanera 3D-TBP). "
+                "Aby uruchomić pełny model 61-cechowy, wgraj plik JSON/CSV z metadanymi 3D-TBP w ustawieniach zaawansowanych."
+            )
+        elif provided_tbp > 0 or provided_pat_z > 0:
+            call_warnings.append(
+                f"Aktywny tryb pełny 3D-TBP: wczytano {provided_tbp} cech morfometrycznych TBP oraz "
+                f"{provided_pat_z} cech wewnątrzpacjenckich *_pat_z"
+                + (
+                    f" (pozostałe brakujące uzupełniono: 3D-TBP={imputed_tbp}, *_pat_z={neutral_pat_z})."
+                    if (imputed_tbp > 0 or neutral_pat_z > 0)
+                    else "."
+                )
+            )
+        elif imputed_tbp > 0 or neutral_pat_z > 0:
             call_warnings.append(
                 f"Formularz obejmuje 5 cech klinicznych — nieobserwowane cechy morfometryczne "
                 f"3D-TBP ({imputed_tbp}) uzupełniono medianą populacyjną potoku, a cechy "
@@ -1103,7 +1437,7 @@ class DiagnosticInferenceEngine:
             malignant_probability=malignant_raw_prob,
             malignant_raw_probability=malignant_raw_prob,
             malignant_cnn_probability=malignant_cnn_prob,
-            malignant_threshold=self.calibration.malignant_threshold,
+            malignant_threshold=active_cal.malignant_threshold,
             risk_level=risk_level,
             gradcam_overlay=overlay_uint8,
             gradcam_side_by_side=side_by_side,
@@ -1116,10 +1450,14 @@ class DiagnosticInferenceEngine:
             calibrated_top_class_name=self.class_names[cal_top_idx],
             calibrated_top_display_label=self.display_labels[cal_top_idx],
             calibrated_top_score=float(prior_adjusted_probs[cal_top_idx]),
-            prior_scale_used=float(self.calibration.majority_prior_scale if prior_applied else 1.0),
+            prior_scale_used=float(active_cal.majority_prior_scale if prior_applied else 1.0),
             cnn_is_demo=self.cnn_is_demo,
             meta_is_demo=self.meta_is_demo,
             imputed_tbp_count=imputed_tbp,
             neutral_pat_z_count=neutral_pat_z,
+            provided_tbp_count=provided_tbp,
+            provided_pat_z_count=provided_pat_z,
+            fusion_mode_used=mode_used,
+            malignant_high_threshold=active_cal.malignant_high_threshold,
             warnings=call_warnings,
         )
