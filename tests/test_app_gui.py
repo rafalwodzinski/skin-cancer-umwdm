@@ -32,10 +32,12 @@ from src.models.inference import (
     DiagnosticInferenceEngine,
     build_meta_feature_frame,
     classify_risk_level,
+    discover_gui_meta_classifier,
     discover_meta_classifier,
     discover_optuna_params_path,
     format_clinical_summary_markdown,
     load_calibration_config,
+    parse_tbp_metadata_file,
     prepare_rgb_image,
     resolve_hf_hub_artifact,
 )
@@ -558,3 +560,151 @@ def test_analyze_button_requires_complete_case_inputs():
     # Komplet pól (z wiekiem lub z zaznaczonym 'Wiek nieznany') -> aktywny
     assert app.is_case_ready_for_analysis(dummy_img, 55, False, 5.0, "female", "head/neck", 1)
     assert app.is_case_ready_for_analysis(dummy_img, None, True, 5.0, "unknown", "unknown", 1)
+
+
+def test_parse_tbp_metadata_file_json_and_csv(tmp_path: Path):
+    json_path = tmp_path / "case_tbp.json"
+    json_path.write_text(
+        json.dumps(
+            {
+                "age_approx": 72,
+                "clin_size_long_diam_mm": 11.4,
+                "sex": "male",
+                "anatom_site_general": "head/neck",
+                "patient_lesion_count_raw": 14,
+                "tbp_lv_deltaLBnorm": 9.8,
+                "tbp_lv_areaMM2": 42.1,
+                "prob_Malignant_melanocytic_proliferations_Melanoma_pat_z": 6.2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    overrides, extra = parse_tbp_metadata_file(json_path)
+    assert overrides["age_approx"] == pytest.approx(72.0)
+    assert overrides["clin_size_long_diam_mm"] == pytest.approx(11.4)
+    assert overrides["sex"] == "male"
+    assert overrides["anatom_site_general"] == "head/neck"
+    assert overrides["patient_lesion_count"] == 14
+    assert extra["tbp_lv_deltaLBnorm"] == pytest.approx(9.8)
+    assert extra["prob_Malignant_melanocytic_proliferations_Melanoma_pat_z"] == pytest.approx(6.2)
+
+    csv_path = tmp_path / "case_tbp.csv"
+    pd.DataFrame(
+        [{"age_approx": 58, "sex": "female", "tbp_lv_areaMM2": 18.5, "clin_size_long_diam_mm_pat_z": 2.4}]
+    ).to_csv(csv_path, index=False)
+    csv_overrides, csv_extra = parse_tbp_metadata_file(csv_path)
+    assert csv_overrides["age_approx"] == pytest.approx(58.0)
+    assert csv_extra["tbp_lv_areaMM2"] == pytest.approx(18.5)
+    assert csv_extra["clin_size_long_diam_mm_pat_z"] == pytest.approx(2.4)
+
+    bad_path = tmp_path / "case.txt"
+    bad_path.write_text("hello", encoding="utf-8")
+    with pytest.raises(ValueError, match="Nieobsługiwane rozszerzenie"):
+        parse_tbp_metadata_file(bad_path)
+
+
+def test_dual_mode_fusion_switches_between_simplified_gui_and_full_3d_tbp(tmp_path: Path):
+    class_names = list(DEFAULT_ISIC2024_IDDX2_CLASSES)
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+
+    # 1. Checkpoint DenseNet-121
+    model = get_model(
+        num_classes=len(class_names),
+        device="cpu",
+        pretrained=False,
+        model_name="densenet121",
+    )
+    torch.save(model.state_dict(), models_dir / "DenseNet-121_fold0.pth")
+
+    # 2. Pełny meta-klasyfikator 3D-TBP oraz uproszczony meta-klasyfikator GUI (bez TBP)
+    full_pipe = _build_real_schema_meta_pipeline(class_names, include_tbp=True)
+    gui_pipe = _build_real_schema_meta_pipeline(class_names, include_tbp=False)
+    joblib.dump(full_pipe, models_dir / "meta_classifier_best.joblib")
+    joblib.dump(gui_pipe, models_dir / "meta_classifier_gui.joblib")
+    (models_dir / "gui_meta_params.json").write_text(
+        json.dumps(
+            {
+                "majority_prior_scale_median": 0.0239,
+                "majority_class_idx": 0,
+                "best_malignant_metrics": {
+                    "malignant_best_threshold": 0.09,
+                    "malignant_screening_threshold": 0.02,
+                    "malignant_high_threshold": 0.09,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert discover_gui_meta_classifier("densenet121", models_dir=models_dir) == (
+        models_dir / "meta_classifier_gui.joblib"
+    )
+    assert discover_gui_meta_classifier("efficientnet_b4", models_dir=models_dir) is None
+
+    engine = DiagnosticInferenceEngine(
+        architecture="densenet121",
+        models_dir=models_dir,
+        img_size=64,
+        device="cpu",
+        allow_demo_fallback=False,
+    )
+    assert engine.is_demo_mode is False
+    assert engine.gui_meta_pipeline is not None
+    assert engine.meta_pipeline is not None
+
+    img = np.full((64, 64, 3), 110, dtype=np.uint8)
+
+    # A. Brak cech 3D-TBP -> automatycznie tryb uproszczony GUI (zero imputowanych cech TBP)
+    simple_meta = ClinicalMetadata(age_approx=65, clin_size_long_diam_mm=8.0, sex="male", anatom_site_general="head/neck")
+    res_simple = engine.predict(img, metadata=simple_meta, fusion_mode="auto")
+    assert res_simple.fusion_mode_used == "simplified_clinical"
+    assert res_simple.imputed_tbp_count == 0
+    assert res_simple.malignant_threshold == pytest.approx(0.02)
+    assert res_simple.malignant_high_threshold == pytest.approx(0.09)
+    summary_simple = format_clinical_summary_markdown(res_simple, simple_meta)
+    assert "tryb uproszczony" in summary_simple
+
+    # B. Z cechami 3D-TBP z pliku JSON -> automatycznie tryb pełny 3D-TBP
+    tbp_json = tmp_path / "patient_tbp.json"
+    tbp_json.write_text(
+        json.dumps(
+            {
+                "tbp_lv_deltaLBnorm": 10.5,
+                "tbp_lv_areaMM2": 36.0,
+                "prob_Benign_unspecified_pat_z": -2.5,
+            }
+        ),
+        encoding="utf-8",
+    )
+    registry = app.EngineRegistry(
+        models_dir=models_dir,
+        img_size=64,
+        device="cpu",
+        allow_demo_fallback=False,
+    )
+    summary_full, fusion_probs, _, cam, _ = app.run_diagnosis(
+        image=img,
+        age_approx=65,
+        age_is_missing=False,
+        clin_size_long_diam_mm=8.0,
+        sex="male",
+        anatom_site_general="head/neck",
+        patient_lesion_count=5,
+        architecture="densenet121",
+        gradcam_target=app.AUTO_GRADCAM_OPTION,
+        apply_prior_calibration=True,
+        gradcam_view_mode="Sama nakładka Grad-CAM",
+        registry=registry,
+        fusion_mode="auto",
+        tbp_metadata_file=tbp_json,
+    )
+    assert "pełny 3D-TBP" in summary_full
+    assert "2 cech TBP" in summary_full
+    assert len(fusion_probs) == len(class_names)
+    assert cam is not None
+
+    # C. Sprawdzenie classify_risk_level z progiem high_threshold
+    assert classify_risk_level(0.01, threshold=0.02, high_threshold=0.09)[0] == "NISKIE RYZYKO"
+    assert classify_risk_level(0.05, threshold=0.02, high_threshold=0.09)[0] == "PODWYŻSZONE RYZYKO"
+    assert classify_risk_level(0.11, threshold=0.02, high_threshold=0.09)[0] == "WYSOKIE RYZYKO"
